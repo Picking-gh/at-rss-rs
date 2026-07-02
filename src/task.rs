@@ -1,0 +1,277 @@
+use crate::{
+    cache::Cache,
+    config::ParsedTask,
+    downloader::DownloaderClient,
+    feed::{self, EntryAction, FeedParser, TorrentItem},
+};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::{sync::Mutex, task::JoinSet, time};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+
+/// A task ready to run, with pre-created downloader clients.
+struct RunningTask {
+    name: String,
+    feeds: Vec<String>,
+    downloaders: Vec<DownloaderClient>,
+    auto_clean_up: Vec<bool>, // parallel to downloaders
+    filter: Option<crate::config::FilterConfig>,
+    extracter: Option<crate::config::ExtracterConfig>,
+    interval_secs: u64,
+    http_client: reqwest::Client,
+}
+
+/// Manages a set of running tasks.
+pub struct TaskRunner {
+    cache: Arc<Mutex<Cache>>,
+    cancel: CancellationToken,
+    handles: JoinSet<()>,
+}
+
+impl TaskRunner {
+    pub fn new(cache: Arc<Mutex<Cache>>) -> Self {
+        Self {
+            cache,
+            cancel: CancellationToken::new(),
+            handles: JoinSet::new(),
+        }
+    }
+
+    pub async fn reload(&mut self, tasks: Vec<ParsedTask>) {
+        info!("reloading tasks...");
+        self.cancel.cancel();
+
+        while let Some(result) = self.handles.join_next().await {
+            if let Err(e) = result {
+                warn!(%e, "task panicked during shutdown");
+            }
+        }
+
+        if tasks.is_empty() {
+            info!("no tasks configured");
+            return;
+        }
+
+        self.cancel = CancellationToken::new();
+
+        for pt in tasks {
+            let token = self.cancel.child_token();
+            let cache = self.cache.clone();
+            let rt = RunningTask::from(pt);
+            self.handles.spawn(async move {
+                run_task(rt, cache, token).await;
+            });
+            time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    pub async fn shutdown(self) {
+        self.cancel.cancel();
+        let mut handles = self.handles;
+        while let Some(result) = handles.join_next().await {
+            if let Err(e) = result {
+                warn!(%e, "task panicked during shutdown");
+            }
+        }
+    }
+}
+
+impl From<ParsedTask> for RunningTask {
+    fn from(pt: ParsedTask) -> Self {
+        let auto_clean_up: Vec<bool> = pt
+            .downloaders
+            .iter()
+            .map(|d| d.auto_clean_up)
+            .collect();
+        let downloaders: Vec<DownloaderClient> = pt
+            .downloaders
+            .iter()
+            .map(DownloaderClient::new)
+            .collect();
+
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("reqwest Client");
+
+        Self {
+            name: pt.name,
+            feeds: pt.feeds,
+            downloaders,
+            auto_clean_up,
+            filter: pt.filter,
+            extracter: pt.extracter,
+            interval_secs: pt.interval_secs,
+            http_client,
+        }
+    }
+}
+
+async fn run_task(task: RunningTask, cache: Arc<Mutex<Cache>>, cancel: CancellationToken) {
+    // Immediate first fetch
+    fetch_once(&task, &cache, false).await;
+
+    let mut interval = time::interval(Duration::from_secs(task.interval_secs));
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                info!(name = %task.name, "task stopped");
+                return;
+            }
+            _ = interval.tick() => {
+                fetch_once(&task, &cache, true).await;
+                cleanup(&task).await;
+            }
+        }
+    }
+}
+
+async fn fetch_once(task: &RunningTask, cache: &Arc<Mutex<Cache>>, ignore_processed: bool) {
+    let retries = 3;
+    for attempt in 0..retries {
+        match do_fetch(task, cache, ignore_processed).await {
+            Ok(()) => return,
+            Err(e) if attempt < retries - 1 => {
+                warn!(name = %task.name, attempt = attempt + 1, %e, "fetch failed, retrying");
+                time::sleep(Duration::from_secs(attempt as u64 + 1)).await;
+            }
+            Err(e) => {
+                error!(name = %task.name, retries, %e, "fetch failed after retries");
+            }
+        }
+    }
+}
+
+async fn do_fetch(
+    task: &RunningTask,
+    cache: &Arc<Mutex<Cache>>,
+    ignore_processed: bool,
+) -> anyhow::Result<()> {
+    // ── Phase 1: snapshot cache state (lock held briefly) ───────────
+    let (known_hashes, per_feed_processed) = {
+        let c = cache.lock().await;
+        (c.all_info_hashes(), snapshot_processed(&c, task, ignore_processed))
+    };
+
+    // ── Phase 2: fetch feeds + evaluate entries (no lock) ───────────
+    for feed_url in &task.feeds {
+        let parser = FeedParser::fetch(
+            feed_url,
+            &task.http_client,
+            task.filter.clone(),
+            task.extracter.clone(),
+        )
+        .await;
+
+        let parser = match parser {
+            Some(p) => p,
+            None => {
+                warn!(url = %feed_url, "skipping feed");
+                continue;
+            }
+        };
+
+        let processed = per_feed_processed
+            .get(feed_url)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut new_items: HashMap<String, Vec<String>> = HashMap::new();
+        for guid in parser.guids() {
+            new_items.insert(guid.clone(), Vec::new());
+        }
+
+        // Two-phase entry processing
+        let mut torrents_to_add: Vec<(String, TorrentItem)> = Vec::new();
+
+        for entry in parser.entries() {
+            let guid = entry.id.clone();
+
+            if ignore_processed && processed.contains_key(&guid) {
+                let cached = processed.get(&guid).cloned().unwrap_or_default();
+                new_items.insert(guid, cached);
+                continue;
+            }
+
+            match parser.evaluate_entry(entry, &known_hashes) {
+                EntryAction::Ready(item) => {
+                    torrents_to_add.push((guid, item));
+                }
+                EntryAction::FetchTorrent { url } => {
+                    // Async download .torrent file, compute infohash
+                    if let Some(hashes) = feed::download_torrent(&url).await {
+                        let all_known = hashes.iter().all(|h| known_hashes.contains_key(h));
+                        if !all_known {
+                            info!(%url, ?hashes, "found torrent");
+                            torrents_to_add.push((guid, TorrentItem {
+                                url: url.clone(),
+                                info_hashes: hashes,
+                            }));
+                        }
+                    }
+                }
+                EntryAction::Skip => {}
+            }
+        }
+
+        // ── Phase 3: try adding torrents to downloaders ─────────────
+        for (guid, torrent) in torrents_to_add {
+            let added = try_add(&task.downloaders, &torrent).await;
+            if added {
+                new_items.insert(guid, torrent.info_hashes);
+            } else {
+                new_items.remove(&guid);
+            }
+        }
+
+        // ── Phase 4: update cache (brief lock) ──────────────────────
+        {
+            let mut c = cache.lock().await;
+            let valid = parser.guid_set();
+            c.remove_not_in(feed_url, &valid);
+            c.set(feed_url, &new_items, ignore_processed);
+        }
+    }
+
+    // Flush after all feeds processed
+    cache.lock().await.flush();
+    Ok(())
+}
+
+/// Snapshot per-feed processed items without holding the lock.
+fn snapshot_processed(
+    cache: &Cache,
+    task: &RunningTask,
+    ignore_processed: bool,
+) -> HashMap<String, HashMap<String, Vec<String>>> {
+    let mut per_feed = HashMap::new();
+    if ignore_processed {
+        for feed_url in &task.feeds {
+            per_feed.insert(feed_url.clone(), cache.get(feed_url));
+        }
+    }
+    per_feed
+}
+
+async fn try_add(clients: &[DownloaderClient], torrent: &TorrentItem) -> bool {
+    for client in clients {
+        match client.add_torrent(&torrent.url).await {
+            Ok(()) => {
+                info!(url = %torrent.url, "torrent added");
+                return true;
+            }
+            Err(e) => {
+                warn!(url = %torrent.url, %e, "failed to add torrent");
+            }
+        }
+    }
+    false
+}
+
+async fn cleanup(task: &RunningTask) {
+    for (i, client) in task.downloaders.iter().enumerate() {
+        if task.auto_clean_up.get(i).copied().unwrap_or(false) {
+            client.cleanup().await;
+        }
+    }
+}

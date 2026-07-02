@@ -1,0 +1,7 @@
+[target.armv7-unknown-linux-musleabihf]
+# musl 静态链接，不需要额外配置
+# cross 会自动使用预置的 Docker 镜像
+
+[build]
+# ARM 编译比较慢，给够超时
+xargo = false

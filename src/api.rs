@@ -1,0 +1,303 @@
+use crate::config::{self, Config};
+use axum::{
+    body::Body,
+    extract::{Path, State},
+    http::{HeaderMap, Request, StatusCode, Uri},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    routing::get,
+    Json, Router,
+};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::watch;
+
+// ── Shared state ────────────────────────────────────────────────────
+
+#[derive(Clone)]
+pub struct ApiState {
+    pub config_path: PathBuf,
+    pub config_lock: Arc<Mutex<()>>,
+    pub api_token: Option<String>,
+    pub reload_tx: watch::Sender<()>,
+}
+
+// ── Router ──────────────────────────────────────────────────────────
+
+pub fn build_router(state: ApiState, web_ui_dir: Option<PathBuf>) -> Router {
+    let api = Router::new()
+        .route("/api/tasks", get(list_tasks).post(create_task))
+        .route(
+            "/api/tasks/{name}",
+            get(get_task).put(update_task).delete(delete_task),
+        );
+
+    if let Some(ui_dir) = web_ui_dir {
+        // Serve static files + SPA fallback
+        let spa_state = SpaState { ui_dir };
+        let spa = Router::new()
+            .fallback(serve_spa)
+            .with_state(spa_state);
+
+        spa.merge(api)
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ))
+            .with_state(state)
+    } else {
+        Router::new()
+            .route("/", get(|| async { "at-rss API is running. No Web UI configured.\n" }))
+            .merge(api)
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ))
+            .with_state(state)
+    }
+}
+
+#[derive(Clone)]
+struct SpaState {
+    ui_dir: PathBuf,
+}
+
+/// Serve static files from the web UI directory, with SPA fallback to index.html.
+async fn serve_spa(State(spa): State<SpaState>, uri: Uri, _req: Request<Body>) -> Response {
+    // Skip auth for static files (API routes go through the api Router which has middleware)
+    let path_str = uri.path().trim_start_matches('/');
+    let file_path = if path_str.is_empty() {
+        spa.ui_dir.join("index.html")
+    } else {
+        // Prevent directory traversal
+        let clean = path_str.split('/').filter(|s| !s.is_empty() && *s != "..").collect::<Vec<_>>().join("/");
+        spa.ui_dir.join(&clean)
+    };
+
+    // Try to read the file
+    if let Ok(content) = tokio::fs::read(&file_path).await {
+        let ct = mime_type(&file_path);
+        return Response::builder()
+            .header("content-type", ct)
+            .body(Body::from(content))
+            .unwrap();
+    }
+
+    // SPA fallback: serve index.html for any non-file path
+    let index = spa.ui_dir.join("index.html");
+    if let Ok(content) = tokio::fs::read(&index).await {
+        return Response::builder()
+            .header("content-type", "text/html; charset=utf-8")
+            .body(Body::from(content))
+            .unwrap();
+    }
+
+    StatusCode::NOT_FOUND.into_response()
+}
+
+fn mime_type(path: &std::path::Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") => "application/javascript; charset=utf-8",
+        Some("json") => "application/json",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        Some("ico") => "image/x-icon",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("ttf") => "font/ttf",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+// ── Auth middleware ─────────────────────────────────────────────────
+
+async fn auth_middleware(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    request: Request<Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if request.uri().path().starts_with("/api") {
+        if let Some(token) = &state.api_token {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "));
+
+            if auth != Some(token.as_str()) {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+        }
+    }
+    Ok(next.run(request).await)
+}
+
+// ── Handlers ────────────────────────────────────────────────────────
+
+async fn list_tasks(State(state): State<ApiState>) -> Result<Json<Config>, AppError> {
+    let _lock = state.config_lock.lock().unwrap();
+    let config = config::read_config_raw(&state.config_path)?;
+
+    let safe: Config = config
+        .into_iter()
+        .map(|(name, mut tc)| {
+            tc.downloaders = tc
+                .downloaders
+                .into_iter()
+                .map(|d| d.mask_credentials())
+                .collect();
+            (name, tc)
+        })
+        .collect();
+
+    Ok(Json(safe))
+}
+
+#[derive(serde::Deserialize)]
+struct CreateTaskRequest {
+    name: String,
+    config: crate::config::TaskConfig,
+}
+
+async fn create_task(
+    State(state): State<ApiState>,
+    Json(req): Json<CreateTaskRequest>,
+) -> Result<(StatusCode, Json<crate::config::TaskConfig>), AppError> {
+    let name = req.name.trim().to_owned();
+    if name.is_empty() {
+        return Err(AppError::bad_request("task name cannot be empty"));
+    }
+    if req.config.downloaders.is_empty() {
+        return Err(AppError::bad_request("task must have at least one downloader"));
+    }
+    if req.config.feeds.0.is_empty() {
+        return Err(AppError::bad_request("task must have at least one feed"));
+    }
+
+    let _lock = state.config_lock.lock().unwrap();
+    let mut config = config::read_config_raw(&state.config_path)?;
+
+    if config.contains_key(&name) {
+        return Err(AppError::conflict(format!(
+            "task '{name}' already exists"
+        )));
+    }
+
+    config.insert(name, req.config.clone());
+    config::write_config_raw(&state.config_path, &config)?;
+    let _ = state.reload_tx.send(());
+
+    Ok((StatusCode::CREATED, Json(req.config.mask_credentials())))
+}
+
+async fn get_task(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+) -> Result<Json<crate::config::TaskConfig>, AppError> {
+    let _lock = state.config_lock.lock().unwrap();
+    let config = config::read_config_raw(&state.config_path)?;
+
+    match config.get(&name) {
+        Some(tc) => Ok(Json(tc.clone().mask_credentials())),
+        None => Err(AppError::not_found(format!("task '{name}' not found"))),
+    }
+}
+
+async fn update_task(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+    Json(mut incoming): Json<crate::config::TaskConfig>,
+) -> Result<Json<crate::config::TaskConfig>, AppError> {
+    if incoming.downloaders.is_empty() {
+        return Err(AppError::bad_request("task must have at least one downloader"));
+    }
+    if incoming.feeds.0.is_empty() {
+        return Err(AppError::bad_request("task must have at least one feed"));
+    }
+
+    let _lock = state.config_lock.lock().unwrap();
+    let mut config = config::read_config_raw(&state.config_path)?;
+
+    let existing = config
+        .get(&name)
+        .ok_or_else(|| AppError::not_found(format!("task '{name}' not found")))?;
+
+    // Preserve credentials from existing config when incoming values are empty
+    for (i, dl) in incoming.downloaders.iter_mut().enumerate() {
+        if let Some(existing_dl) = existing.downloaders.get(i) {
+            if dl.token.is_none() {
+                dl.token = existing_dl.token.clone();
+            }
+            if dl.username.is_none() {
+                dl.username = existing_dl.username.clone();
+            }
+            if dl.password.is_none() {
+                dl.password = existing_dl.password.clone();
+            }
+        }
+    }
+
+    config.insert(name.clone(), incoming.clone());
+    config::write_config_raw(&state.config_path, &config)?;
+    let _ = state.reload_tx.send(());
+
+    Ok(Json(incoming.mask_credentials()))
+}
+
+async fn delete_task(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+) -> Result<String, AppError> {
+    let _lock = state.config_lock.lock().unwrap();
+    let mut config = config::read_config_raw(&state.config_path)?;
+
+    if config.remove(&name).is_none() {
+        return Err(AppError::not_found(format!("task '{name}' not found")));
+    }
+
+    config::write_config_raw(&state.config_path, &config)?;
+    let _ = state.reload_tx.send(());
+
+    Ok(format!("Task '{name}' deleted successfully"))
+}
+
+// ── Error type ──────────────────────────────────────────────────────
+
+struct AppError {
+    message: String,
+    status: StatusCode,
+}
+
+impl AppError {
+    fn bad_request(msg: impl Into<String>) -> Self {
+        Self { message: msg.into(), status: StatusCode::BAD_REQUEST }
+    }
+    fn not_found(msg: impl Into<String>) -> Self {
+        Self { message: msg.into(), status: StatusCode::NOT_FOUND }
+    }
+    fn conflict(msg: impl Into<String>) -> Self {
+        Self { message: msg.into(), status: StatusCode::CONFLICT }
+    }
+}
+
+impl From<anyhow::Error> for AppError {
+    fn from(e: anyhow::Error) -> Self {
+        Self {
+            message: format!("{e:#}"),
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.status, self.message).into_response()
+    }
+}
