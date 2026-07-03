@@ -128,8 +128,11 @@ async fn auth_middleware(
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.strip_prefix("Bearer "));
 
+            if auth.is_none() {
+                return Ok((StatusCode::UNAUTHORIZED, "Unauthorized: Missing or invalid Authorization header").into_response());
+            }
             if auth != Some(token.as_str()) {
-                return Err(StatusCode::UNAUTHORIZED);
+                return Ok((StatusCode::UNAUTHORIZED, "Unauthorized: Invalid token").into_response());
             }
         }
     }
@@ -169,13 +172,13 @@ async fn create_task(
 ) -> Result<(StatusCode, Json<crate::config::TaskConfig>), AppError> {
     let name = req.name.trim().to_owned();
     if name.is_empty() {
-        return Err(AppError::bad_request("task name cannot be empty"));
+        return Err(AppError::bad_request("Task name cannot be empty"));
     }
     if req.config.downloaders.is_empty() {
-        return Err(AppError::bad_request("task must have at least one downloader"));
+        return Err(AppError::bad_request("Task must have at least one downloader"));
     }
     if req.config.feeds.0.is_empty() {
-        return Err(AppError::bad_request("task must have at least one feed"));
+        return Err(AppError::bad_request("Task must have at least one feed"));
     }
 
     let _lock = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -183,7 +186,7 @@ async fn create_task(
 
     if config.contains_key(&name) {
         return Err(AppError::conflict(format!(
-            "task '{name}' already exists"
+            "task with name '{name}' already exists"
         )));
     }
 
@@ -203,7 +206,7 @@ async fn get_task(
 
     match config.get(&name) {
         Some(tc) => Ok(Json(tc.clone().mask_credentials())),
-        None => Err(AppError::not_found(format!("task '{name}' not found"))),
+        None => Err(AppError::not_found(format!("Task '{name}' not found"))),
     }
 }
 
@@ -213,10 +216,10 @@ async fn update_task(
     Json(mut incoming): Json<crate::config::TaskConfig>,
 ) -> Result<Json<crate::config::TaskConfig>, AppError> {
     if incoming.downloaders.is_empty() {
-        return Err(AppError::bad_request("task must have at least one downloader"));
+        return Err(AppError::bad_request("Task must have at least one downloader"));
     }
     if incoming.feeds.0.is_empty() {
-        return Err(AppError::bad_request("task must have at least one feed"));
+        return Err(AppError::bad_request("Task must have at least one feed"));
     }
 
     let _lock = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -224,10 +227,11 @@ async fn update_task(
 
     let existing = config
         .get(&name)
-        .ok_or_else(|| AppError::not_found(format!("task '{name}' not found")))?;
+        .ok_or_else(|| AppError::not_found(format!("Task '{name}' not found")))?;
 
     // Preserve credentials from existing config when incoming values are empty.
     // Match by (type, host, port) instead of array index to survive reordering.
+    // Treat None and Some("") as empty (matching Go's `== ""` semantics).
     for dl in incoming.downloaders.iter_mut() {
         let existing_dl = existing.downloaders.iter().find(|ed| {
             ed.downloader_type == dl.downloader_type
@@ -235,13 +239,13 @@ async fn update_task(
                 && ed.port == dl.port
         });
         if let Some(existing_dl) = existing_dl {
-            if dl.token.is_none() {
+            if dl.token.as_deref().map_or(true, |s| s.is_empty()) {
                 dl.token = existing_dl.token.clone();
             }
-            if dl.username.is_none() {
+            if dl.username.as_deref().map_or(true, |s| s.is_empty()) {
                 dl.username = existing_dl.username.clone();
             }
-            if dl.password.is_none() {
+            if dl.password.as_deref().map_or(true, |s| s.is_empty()) {
                 dl.password = existing_dl.password.clone();
             }
         }
@@ -262,7 +266,7 @@ async fn delete_task(
     let mut config = config::read_config_raw(&state.config_path)?;
 
     if config.remove(&name).is_none() {
-        return Err(AppError::not_found(format!("task '{name}' not found")));
+        return Err(AppError::not_found(format!("Task '{name}' not found")));
     }
 
     config::write_config_raw(&state.config_path, &config)?;

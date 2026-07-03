@@ -16,8 +16,11 @@ pub struct TaskConfig {
     pub downloaders: Vec<DownloaderConfig>,
     #[serde(default)]
     pub feeds: OneOrManyStrings,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<FilterConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub extracter: Option<ExtracterConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub interval: Option<u64>,
 }
 
@@ -68,11 +71,13 @@ impl Default for OneOrManyStrings {
 pub struct DownloaderConfig {
     #[serde(rename = "type")]
     pub downloader_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    #[serde(rename = "rpcPath")]
+    #[serde(rename = "rpcPath", skip_serializing_if = "Option::is_none")]
     pub rpc_path: Option<String>,
-    #[serde(rename = "useHttps")]
+    #[serde(rename = "useHttps", skip_serializing_if = "Option::is_none")]
     pub use_https: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,

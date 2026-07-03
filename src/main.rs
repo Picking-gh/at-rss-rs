@@ -23,7 +23,7 @@ use tracing::{error, info, warn};
 #[command(version)]
 struct Cli {
     /// Config file path
-    #[arg(short, long, default_value = "at-rss.conf")]
+    #[arg(short, long = "conf", visible_alias = "config", default_value = "at-rss.conf")]
     config: PathBuf,
 
     /// Listen address for the web UI/API (e.g., ':8080')
