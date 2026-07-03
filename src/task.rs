@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::Mutex, task::JoinSet, time};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// A task ready to run, with pre-created downloader clients.
 struct RunningTask {
@@ -114,10 +114,10 @@ impl From<ParsedTask> for RunningTask {
 }
 
 async fn run_task(task: RunningTask, cache: Arc<Mutex<Cache>>, cancel: CancellationToken) {
-    // Immediate first fetch
-    fetch_once(&task, &cache, false).await;
-
     let mut interval = time::interval(Duration::from_secs(task.interval_secs));
+    // tokio::time::interval fires immediately on first tick (unlike Go's time.NewTicker).
+    // Track the first tick to use ignore_processed=false only on the initial fetch.
+    let mut first_tick = true;
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
@@ -125,8 +125,9 @@ async fn run_task(task: RunningTask, cache: Arc<Mutex<Cache>>, cancel: Cancellat
                 return;
             }
             _ = interval.tick() => {
-                fetch_once(&task, &cache, true).await;
+                fetch_once(&task, &cache, !first_tick).await;
                 cleanup(&task).await;
+                first_tick = false;
             }
         }
     }
@@ -154,15 +155,18 @@ async fn do_fetch(
     ignore_processed: bool,
 ) -> anyhow::Result<()> {
     // ── Phase 1: snapshot cache state (two brief lock acquisitions) ─
-    let known_hashes = {
+    let cached_hashes = {
         cache.lock().await.all_info_hashes()
     };
-    let per_feed_processed = {
+    let feed_cache = {
         let c = cache.lock().await;
-        snapshot_processed(&c, task, ignore_processed)
+        load_feed_cache(&c, task)
     };
 
     // ── Phase 2: fetch feeds + evaluate entries (no lock) ───────────
+    // Local mutable set: starts with cached hashes, updated in-cycle
+    // so that feed B sees hashes added by feed A in the same task.
+    let mut known_hashes = (*cached_hashes).clone();
     let mut feeds_processed = 0usize;
     let mut last_feed_err: Option<anyhow::Error> = None;
 
@@ -186,13 +190,13 @@ async fn do_fetch(
         };
         feeds_processed += 1;
 
-        let processed = per_feed_processed
+        let processed = feed_cache
             .get(feed_url)
             .cloned()
             .unwrap_or_default();
 
-        // Only store GUIDs that actually yielded info-hashes (no empty entries)
         let mut new_items: HashMap<String, Vec<String>> = HashMap::new();
+        let mut added_count = 0usize;
 
         // Two-phase entry processing
         let mut torrents_to_add: Vec<(String, TorrentItem)> = Vec::new();
@@ -211,19 +215,64 @@ async fn do_fetch(
                     torrents_to_add.push((guid, item));
                 }
                 EntryAction::FetchTorrent { url } => {
-                    // Async download .torrent file, compute infohash
-                    if let Some(hashes) = feed::download_torrent(&task.http_client, &url).await {
-                        let all_known = hashes.iter().all(|h| known_hashes.contains(h));
-                        if !all_known {
-                            info!(%url, ?hashes, "found torrent");
+                    // Check if we already have hashes for this GUID in cache
+                    let cached_hashes = feed_cache
+                        .get(feed_url)
+                        .and_then(|p| p.get(&guid))
+                        .cloned();
+                    if let Some(ref hashes) = cached_hashes {
+                        if !hashes.is_empty() {
+                            // Already downloaded and hashed — skip re-download
+                            let all_known = hashes.iter().all(|h| known_hashes.contains(h));
+                            if all_known {
+                                debug!(%url, ?hashes, "torrent hash already known from cache, skipping");
+                                new_items.insert(guid, hashes.clone());
+                                continue;
+                            }
+                            // Hash not in known_hashes (unlikely after restart) → use cached hash
+                            info!(%url, ?hashes, "using cached torrent hash");
                             torrents_to_add.push((guid, TorrentItem {
                                 url: url.clone(),
-                                info_hashes: hashes,
+                                info_hashes: hashes.clone(),
                             }));
+                            continue;
+                        }
+                        // Empty cached hashes = permanent failure — skip
+                        debug!(%url, "previously failed, skipping");
+                        new_items.insert(guid, vec![]);
+                        continue;
+                    }
+                    // Async download .torrent file, compute infohash
+                    match feed::download_torrent(&task.http_client, &url).await {
+                        Some(hashes) if hashes.is_empty() => {
+                            // Empty hashes = permanent skip (403/404/too large).
+                            // Cache as processed to avoid retrying every cycle.
+                            new_items.insert(guid, vec![]);
+                        }
+                        Some(hashes) => {
+                            let all_known = hashes.iter().all(|h| known_hashes.contains(h));
+                            if all_known {
+                                debug!(%url, ?hashes, "torrent hash already known, skipping");
+                            } else {
+                                info!(%url, ?hashes, "found torrent");
+                                torrents_to_add.push((guid, TorrentItem {
+                                    url: url.clone(),
+                                    info_hashes: hashes,
+                                }));
+                            }
+                        }
+                        None => {
+                            // Transient error (network, server error) — will retry next cycle
+                            warn!(%url, "torrent download failed (transient), will retry");
                         }
                     }
                 }
-                EntryAction::Skip => {}
+                EntryAction::Skip => {
+                    // Item was evaluated and skipped (filter, no enclosure, known hash).
+                    // Cache to avoid re-evaluation on next cycle.
+                    // On config reload, ignore_processed=false re-evaluates everything.
+                    new_items.insert(guid, vec![]);
+                }
             }
         }
 
@@ -231,6 +280,11 @@ async fn do_fetch(
         for (guid, torrent) in torrents_to_add {
             let added = try_add(&task.downloaders, &torrent).await;
             if added {
+                added_count += 1;
+                // Track in-cycle so subsequent feeds see this hash
+                for h in &torrent.info_hashes {
+                    known_hashes.insert(h.clone());
+                }
                 new_items.insert(guid, torrent.info_hashes);
             } else {
                 new_items.remove(&guid);
@@ -244,6 +298,7 @@ async fn do_fetch(
             c.remove_not_in(feed_url, &valid);
             c.set(feed_url, &new_items, ignore_processed);
         }
+        info!(url = %feed_url, total = parser.items.len(), added = added_count, cached = new_items.len(), "feed processed");
     }
 
     // Flush after all feeds processed
@@ -256,17 +311,16 @@ async fn do_fetch(
     Ok(())
 }
 
-/// Snapshot per-feed processed items without holding the lock.
-fn snapshot_processed(
+/// Load cached items for all feeds in this task.
+/// Always loads the full cache so cached hashes are available even
+/// on reload, avoiding unnecessary .torrent re-downloads.
+fn load_feed_cache(
     cache: &Cache,
     task: &RunningTask,
-    ignore_processed: bool,
 ) -> HashMap<String, HashMap<String, Vec<String>>> {
     let mut per_feed = HashMap::new();
-    if ignore_processed {
-        for feed_url in &task.feeds {
-            per_feed.insert(feed_url.clone(), cache.get(feed_url));
-        }
+    for feed_url in &task.feeds {
+        per_feed.insert(feed_url.clone(), cache.get(feed_url));
     }
     per_feed
 }

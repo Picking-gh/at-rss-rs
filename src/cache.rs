@@ -98,9 +98,10 @@ impl Cache {
         });
         let mut changed = false;
         for (guid, hashes) in items {
+            let is_new = !entry.items.contains_key(guid);
             let existing = entry.items.entry(guid.clone()).or_default();
             if overwrite || existing.is_empty() {
-                if *existing != *hashes {
+                if is_new || *existing != *hashes {
                     *existing = hashes.clone();
                     changed = true;
                 }

@@ -236,60 +236,65 @@ async fn tr_call<T: Serialize>(
     method: &str,
     args: &T,
 ) -> anyhow::Result<serde_json::Value> {
-    let tag = TR_TAG.fetch_add(1, Ordering::Relaxed);
-    let body = TrRequest {
-        method: method.into(),
-        arguments: args,
-        tag: Some(tag),
-    };
+    // At most 2 attempts: first without session-id (or with cached one),
+    // second with refreshed session-id on 409. Prevents infinite recursion.
+    for attempt in 0u8..2 {
+        let tag = TR_TAG.fetch_add(1, Ordering::Relaxed);
+        let body = TrRequest {
+            method: method.into(),
+            arguments: args,
+            tag: Some(tag),
+        };
 
-    let mut req = client.post(rpc_url).json(&body);
-    if let Some((user, pass)) = auth {
-        req = req.basic_auth(user, Some(pass));
-    }
-    let sid = session_id.lock().unwrap().clone();
-    if let Some(ref sid) = sid {
-        req = req.header("X-Transmission-Session-Id", sid.as_str());
-    }
-
-    let resp = req.send().await.map_err(|e| {
-        anyhow::anyhow!("transmission request ({method}): {e}")
-    })?;
-
-    // Session-id renewal: 409 on first attempt means we need a new session
-    if resp.status() == reqwest::StatusCode::CONFLICT {
-        if let Some(new_sid) = resp
-            .headers()
-            .get("X-Transmission-Session-Id")
-            .and_then(|v| v.to_str().ok())
-        {
-            *session_id.lock().unwrap() = Some(new_sid.to_owned());
-            // Retry with the new session-id
-            return Box::pin(tr_call(client, rpc_url, session_id, auth, method, args)).await;
+        let mut req = client.post(rpc_url).json(&body);
+        if let Some((user, pass)) = auth {
+            req = req.basic_auth(user, Some(pass));
         }
-        return Err(anyhow::anyhow!("transmission 409 without session-id"));
+        let sid = session_id.lock().unwrap().clone();
+        if let Some(ref sid) = sid {
+            req = req.header("X-Transmission-Session-Id", sid.as_str());
+        }
+
+        let resp = req.send().await.map_err(|e| {
+            anyhow::anyhow!("transmission request ({method}): {e}")
+        })?;
+
+        // Session-id renewal: 409 means we need a new session (attempt 0 only)
+        if resp.status() == reqwest::StatusCode::CONFLICT && attempt == 0 {
+            if let Some(new_sid) = resp
+                .headers()
+                .get("X-Transmission-Session-Id")
+                .and_then(|v| v.to_str().ok())
+            {
+                *session_id.lock().unwrap() = Some(new_sid.to_owned());
+                continue;
+            }
+            return Err(anyhow::anyhow!("transmission 409 without session-id"));
+        }
+
+        let status = resp.status();
+        let body_bytes = resp.bytes().await.map_err(|e| {
+            anyhow::anyhow!("transmission response ({method}) read: {e}")
+        })?;
+
+        if !status.is_success() {
+            return Err(anyhow::anyhow!(
+                "transmission ({method}) status {status}"
+            ));
+        }
+
+        let resp: TrResponse = serde_json::from_slice(&body_bytes).map_err(|e| {
+            anyhow::anyhow!("transmission ({method}) decode: {e}")
+        })?;
+
+        if resp.result != "success" {
+            return Err(anyhow::anyhow!("transmission error ({method}): {}", resp.result));
+        }
+
+        return Ok(resp.arguments.unwrap_or(serde_json::Value::Null));
     }
 
-    let status = resp.status();
-    let body_bytes = resp.bytes().await.map_err(|e| {
-        anyhow::anyhow!("transmission response ({method}) read: {e}")
-    })?;
-
-    if !status.is_success() {
-        return Err(anyhow::anyhow!(
-            "transmission ({method}) status {status}"
-        ));
-    }
-
-    let resp: TrResponse = serde_json::from_slice(&body_bytes).map_err(|e| {
-        anyhow::anyhow!("transmission ({method}) decode: {e}")
-    })?;
-
-    if resp.result != "success" {
-        return Err(anyhow::anyhow!("transmission error ({method}): {}", resp.result));
-    }
-
-    Ok(resp.arguments.unwrap_or(serde_json::Value::Null))
+    Err(anyhow::anyhow!("transmission ({method}): too many 409 retries"))
 }
 
 async fn add_transmission(

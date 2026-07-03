@@ -130,7 +130,7 @@ impl FeedParser {
         let title = zhconv::t2s(title).to_lowercase();
         let filter = match &self.filter {
             Some(f) => f,
-            None => return false,
+            None => return false, // no filter → download everything
         };
 
         for kw_group in &filter.exclude {
@@ -139,8 +139,13 @@ impl FeedParser {
             }
         }
 
+        // SAFETY: if both include and exclude are empty, match nothing
+        // (prevents accidental mass-download when clearing all keywords).
+        // exclude-only (include empty, exclude non-empty) still works normally:
+        // items are checked against exclude above, non-matching items pass through.
+        // To download everything, omit the filter section entirely (null).
         if filter.include.is_empty() {
-            return false;
+            return filter.exclude.is_empty();
         }
         for kw_group in &filter.include {
             if all_keywords_match(&title, kw_group) {
@@ -290,18 +295,30 @@ const MAX_TORRENT_SIZE: usize = 10 << 20;
 /// Download a .torrent file from `url`, compute its info-hash.
 /// Uses the provided `client` for connection reuse.
 pub async fn download_torrent(client: &reqwest::Client, url: &str) -> Option<Vec<String>> {
-    let resp = client.get(url).send().await.ok()?;
+    let resp = match client.get(url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(%url, %e, "torrent download network error");
+            return None; // transient — caller may retry
+        }
+    };
 
-    if !resp.status().is_success() {
-        warn!(%url, status = %resp.status(), "torrent download returned non-2xx");
-        return None;
+    let status = resp.status();
+    if !status.is_success() {
+        if status.is_client_error() {
+            // Permanent failure (403/404) — don't retry
+            warn!(%url, %status, "torrent download HTTP client error (skipping permanently)");
+            return Some(vec![]); // empty hashes signals permanent skip
+        }
+        warn!(%url, %status, "torrent download returned non-2xx");
+        return None; // server error — may retry
     }
 
     let bytes = match resp.bytes().await {
         Ok(b) if b.len() <= MAX_TORRENT_SIZE => b,
         Ok(b) => {
             warn!(%url, size = b.len(), "torrent file too large");
-            return None;
+            return Some(vec![]);
         }
         Err(e) => {
             warn!(%url, %e, "failed to read torrent body");
