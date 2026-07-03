@@ -4,7 +4,8 @@ use crate::{
     downloader::DownloaderClient,
     feed::{self, EntryAction, FeedParser, TorrentItem},
 };
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::collections::HashMap;
+use std::{sync::Arc, time::Duration};
 use tokio::{sync::Mutex, task::JoinSet, time};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -152,10 +153,13 @@ async fn do_fetch(
     cache: &Arc<Mutex<Cache>>,
     ignore_processed: bool,
 ) -> anyhow::Result<()> {
-    // ── Phase 1: snapshot cache state (lock held briefly) ───────────
-    let (known_hashes, per_feed_processed) = {
+    // ── Phase 1: snapshot cache state (two brief lock acquisitions) ─
+    let known_hashes = {
+        cache.lock().await.all_info_hashes()
+    };
+    let per_feed_processed = {
         let c = cache.lock().await;
-        (c.all_info_hashes(), snapshot_processed(&c, task, ignore_processed))
+        snapshot_processed(&c, task, ignore_processed)
     };
 
     // ── Phase 2: fetch feeds + evaluate entries (no lock) ───────────
