@@ -54,14 +54,19 @@ impl TaskRunner {
 
         self.cancel = CancellationToken::new();
 
-        for pt in tasks {
+        for (i, pt) in tasks.into_iter().enumerate() {
             let token = self.cancel.child_token();
             let cache = self.cache.clone();
             let rt = RunningTask::from(pt);
             self.handles.spawn(async move {
+                // Stagger initial fetch: 3s per task index to avoid
+                // all tasks hitting the network simultaneously.
+                let delay = (i as u64) * 3;
+                if delay > 0 {
+                    time::sleep(Duration::from_secs(delay)).await;
+                }
                 run_task(rt, cache, token).await;
             });
-            time::sleep(Duration::from_secs(2)).await;
         }
     }
 
@@ -154,6 +159,9 @@ async fn do_fetch(
     };
 
     // ── Phase 2: fetch feeds + evaluate entries (no lock) ───────────
+    let mut feeds_processed = 0usize;
+    let mut last_feed_err: Option<anyhow::Error> = None;
+
     for feed_url in &task.feeds {
         let parser = FeedParser::fetch(
             feed_url,
@@ -164,27 +172,28 @@ async fn do_fetch(
         .await;
 
         let parser = match parser {
-            Some(p) => p,
-            None => {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                last_feed_err = Some(anyhow::anyhow!("failed to fetch feed: {feed_url}"));
                 warn!(url = %feed_url, "skipping feed");
                 continue;
             }
+            Err(e) => return Err(e),
         };
+        feeds_processed += 1;
 
         let processed = per_feed_processed
             .get(feed_url)
             .cloned()
             .unwrap_or_default();
 
+        // Only store GUIDs that actually yielded info-hashes (no empty entries)
         let mut new_items: HashMap<String, Vec<String>> = HashMap::new();
-        for guid in parser.guids() {
-            new_items.insert(guid.clone(), Vec::new());
-        }
 
         // Two-phase entry processing
         let mut torrents_to_add: Vec<(String, TorrentItem)> = Vec::new();
 
-        for entry in parser.entries() {
+        for entry in &parser.items {
             let guid = entry.id.clone();
 
             if ignore_processed && processed.contains_key(&guid) {
@@ -199,8 +208,8 @@ async fn do_fetch(
                 }
                 EntryAction::FetchTorrent { url } => {
                     // Async download .torrent file, compute infohash
-                    if let Some(hashes) = feed::download_torrent(&url).await {
-                        let all_known = hashes.iter().all(|h| known_hashes.contains_key(h));
+                    if let Some(hashes) = feed::download_torrent(&task.http_client, &url).await {
+                        let all_known = hashes.iter().all(|h| known_hashes.contains(h));
                         if !all_known {
                             info!(%url, ?hashes, "found torrent");
                             torrents_to_add.push((guid, TorrentItem {
@@ -235,6 +244,11 @@ async fn do_fetch(
 
     // Flush after all feeds processed
     cache.lock().await.flush();
+
+    if feeds_processed == 0 && !task.feeds.is_empty() {
+        let err = last_feed_err.unwrap_or_else(|| anyhow::anyhow!("all feeds failed to fetch"));
+        return Err(err);
+    }
     Ok(())
 }
 

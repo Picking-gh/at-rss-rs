@@ -12,7 +12,6 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use tokio::sync::watch;
 
 // ── Shared state ────────────────────────────────────────────────────
 
@@ -21,7 +20,6 @@ pub struct ApiState {
     pub config_path: PathBuf,
     pub config_lock: Arc<Mutex<()>>,
     pub api_token: Option<String>,
-    pub reload_tx: watch::Sender<()>,
 }
 
 // ── Router ──────────────────────────────────────────────────────────
@@ -66,7 +64,6 @@ struct SpaState {
 
 /// Serve static files from the web UI directory, with SPA fallback to index.html.
 async fn serve_spa(State(spa): State<SpaState>, uri: Uri, _req: Request<Body>) -> Response {
-    // Skip auth for static files (API routes go through the api Router which has middleware)
     let path_str = uri.path().trim_start_matches('/');
     let file_path = if path_str.is_empty() {
         spa.ui_dir.join("index.html")
@@ -82,7 +79,7 @@ async fn serve_spa(State(spa): State<SpaState>, uri: Uri, _req: Request<Body>) -
         return Response::builder()
             .header("content-type", ct)
             .body(Body::from(content))
-            .unwrap();
+            .expect("static content-type header should never fail");
     }
 
     // SPA fallback: serve index.html for any non-file path
@@ -91,7 +88,7 @@ async fn serve_spa(State(spa): State<SpaState>, uri: Uri, _req: Request<Body>) -
         return Response::builder()
             .header("content-type", "text/html; charset=utf-8")
             .body(Body::from(content))
-            .unwrap();
+            .expect("static content-type header should never fail");
     }
 
     StatusCode::NOT_FOUND.into_response()
@@ -142,7 +139,7 @@ async fn auth_middleware(
 // ── Handlers ────────────────────────────────────────────────────────
 
 async fn list_tasks(State(state): State<ApiState>) -> Result<Json<Config>, AppError> {
-    let _lock = state.config_lock.lock().unwrap();
+    let _lock = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
     let config = config::read_config_raw(&state.config_path)?;
 
     let safe: Config = config
@@ -181,7 +178,7 @@ async fn create_task(
         return Err(AppError::bad_request("task must have at least one feed"));
     }
 
-    let _lock = state.config_lock.lock().unwrap();
+    let _lock = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut config = config::read_config_raw(&state.config_path)?;
 
     if config.contains_key(&name) {
@@ -192,7 +189,7 @@ async fn create_task(
 
     config.insert(name, req.config.clone());
     config::write_config_raw(&state.config_path, &config)?;
-    let _ = state.reload_tx.send(());
+    // reload is triggered by the file watcher (debounce=5s, first tick immediate)
 
     Ok((StatusCode::CREATED, Json(req.config.mask_credentials())))
 }
@@ -201,7 +198,7 @@ async fn get_task(
     State(state): State<ApiState>,
     Path(name): Path<String>,
 ) -> Result<Json<crate::config::TaskConfig>, AppError> {
-    let _lock = state.config_lock.lock().unwrap();
+    let _lock = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
     let config = config::read_config_raw(&state.config_path)?;
 
     match config.get(&name) {
@@ -222,16 +219,22 @@ async fn update_task(
         return Err(AppError::bad_request("task must have at least one feed"));
     }
 
-    let _lock = state.config_lock.lock().unwrap();
+    let _lock = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut config = config::read_config_raw(&state.config_path)?;
 
     let existing = config
         .get(&name)
         .ok_or_else(|| AppError::not_found(format!("task '{name}' not found")))?;
 
-    // Preserve credentials from existing config when incoming values are empty
-    for (i, dl) in incoming.downloaders.iter_mut().enumerate() {
-        if let Some(existing_dl) = existing.downloaders.get(i) {
+    // Preserve credentials from existing config when incoming values are empty.
+    // Match by (type, host, port) instead of array index to survive reordering.
+    for dl in incoming.downloaders.iter_mut() {
+        let existing_dl = existing.downloaders.iter().find(|ed| {
+            ed.downloader_type == dl.downloader_type
+                && ed.host == dl.host
+                && ed.port == dl.port
+        });
+        if let Some(existing_dl) = existing_dl {
             if dl.token.is_none() {
                 dl.token = existing_dl.token.clone();
             }
@@ -246,7 +249,7 @@ async fn update_task(
 
     config.insert(name.clone(), incoming.clone());
     config::write_config_raw(&state.config_path, &config)?;
-    let _ = state.reload_tx.send(());
+    // reload is triggered by the file watcher
 
     Ok(Json(incoming.mask_credentials()))
 }
@@ -255,7 +258,7 @@ async fn delete_task(
     State(state): State<ApiState>,
     Path(name): Path<String>,
 ) -> Result<String, AppError> {
-    let _lock = state.config_lock.lock().unwrap();
+    let _lock = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut config = config::read_config_raw(&state.config_path)?;
 
     if config.remove(&name).is_none() {
@@ -263,7 +266,7 @@ async fn delete_task(
     }
 
     config::write_config_raw(&state.config_path, &config)?;
-    let _ = state.reload_tx.send(());
+    // reload is triggered by the file watcher
 
     Ok(format!("Task '{name}' deleted successfully"))
 }

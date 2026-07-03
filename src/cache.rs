@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -24,11 +24,13 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// Load or create the cache file at `~/.cache/at-rss.json`.
+    /// Load or create the cache file at `~/.cache/at-rss-rs.json`.
     pub fn new() -> anyhow::Result<Self> {
         let home = std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_else(|_| ".".into());
+            .ok()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("HOME environment variable not set"))?;
         let file_path = Path::new(&home).join(".cache").join("at-rss-rs.json");
 
         let data = match std::fs::read_to_string(&file_path) {
@@ -88,10 +90,10 @@ impl Cache {
     }
 
     /// Remove entries whose GUID is no longer present in the feed.
-    pub fn remove_not_in(&mut self, feed_url: &str, valid_guids: &HashMap<String, Vec<String>>) {
+    pub fn remove_not_in(&mut self, feed_url: &str, valid_guids: &HashSet<String>) {
         if let Some(entry) = self.data.get_mut(feed_url) {
             let before = entry.items.len();
-            entry.items.retain(|guid, _| valid_guids.contains_key(guid));
+            entry.items.retain(|guid, _| valid_guids.contains(guid));
             if entry.items.len() != before {
                 entry.timestamp = now_secs();
             }
@@ -99,12 +101,12 @@ impl Cache {
     }
 
     /// Collect all known info-hashes across all feeds.
-    pub fn all_info_hashes(&self) -> HashMap<String, ()> {
-        let mut set = HashMap::new();
+    pub fn all_info_hashes(&self) -> HashSet<String> {
+        let mut set = HashSet::new();
         for fc in self.data.values() {
             for hashes in fc.items.values() {
                 for h in hashes {
-                    set.insert(h.clone(), ());
+                    set.insert(h.clone());
                 }
             }
         }

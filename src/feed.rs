@@ -4,7 +4,7 @@ use anyhow::Context;
 use feed_rs::model::Entry;
 use regex::Regex;
 use sha1::{Digest, Sha1};
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashSet;
 use tracing::{debug, info, warn};
 
 /// Result of processing a feed item: a torrent to be downloaded.
@@ -45,12 +45,12 @@ impl FeedParser {
         client: &reqwest::Client,
         filter: Option<FilterConfig>,
         extracter: Option<ExtracterConfig>,
-    ) -> Option<Self> {
+    ) -> anyhow::Result<Option<Self>> {
         let resp = match client.get(feed_url).send().await {
             Ok(r) => r,
             Err(e) => {
                 warn!(url = %feed_url, "failed to fetch feed: {e}");
-                return None;
+                return Ok(None);
             }
         };
 
@@ -58,7 +58,7 @@ impl FeedParser {
             Ok(b) => b,
             Err(e) => {
                 warn!(url = %feed_url, "failed to read feed body: {e}");
-                return None;
+                return Ok(None);
             }
         };
 
@@ -66,25 +66,25 @@ impl FeedParser {
             Ok(f) => f,
             Err(e) => {
                 warn!(url = %feed_url, "failed to parse feed: {e}");
-                return None;
+                return Ok(None);
             }
         };
 
-        let parsed_extracter = extracter.map(|e| ParsedExtracter {
-            tag: e.tag.to_lowercase(),
-            re: Regex::new(&e.pattern).expect("extracter pattern should be valid regex"),
-        });
+        let parsed_extracter = match extracter {
+            Some(e) => {
+                let tag = e.tag.to_lowercase();
+                let re = Regex::new(&e.pattern)
+                    .map_err(|err| anyhow::anyhow!("invalid extracter pattern: {err}"))?;
+                Some(ParsedExtracter { tag, re })
+            }
+            None => None,
+        };
 
-        Some(Self {
+        Ok(Some(Self {
             items: feed.entries,
             filter,
             extracter: parsed_extracter,
-        })
-    }
-
-    /// Iterator over entry GUIDs.
-    pub fn guids(&self) -> Vec<String> {
-        self.items.iter().map(|e| e.id.clone()).collect()
+        }))
     }
 
     /// Evaluate a single entry synchronously (no network I/O).
@@ -92,7 +92,7 @@ impl FeedParser {
     pub fn evaluate_entry(
         &self,
         entry: &Entry,
-        known_hashes: &HashMap<String, ()>,
+        known_hashes: &HashSet<String>,
     ) -> EntryAction {
         let title = entry
             .title
@@ -100,10 +100,7 @@ impl FeedParser {
             .map(|t| t.content.clone())
             .unwrap_or_default();
 
-        // Convert traditional → simplified for consistent filtering
-        let title_normalized = zhconv::t2s(&title);
-
-        if self.should_skip(&title_normalized) {
+        if self.should_skip(&title) {
             return EntryAction::Skip;
         }
 
@@ -121,7 +118,8 @@ impl FeedParser {
     // ── Filter logic ───────────────────────────────────────────────
 
     fn should_skip(&self, title: &str) -> bool {
-        let title = title.to_lowercase();
+        // t2s + lowercase here; filter keywords are already normalized at config parse time.
+        let title = zhconv::t2s(title).to_lowercase();
         let filter = match &self.filter {
             Some(f) => f,
             None => return false,
@@ -150,7 +148,7 @@ impl FeedParser {
         &self,
         entry: &Entry,
         ext: &ParsedExtracter,
-        known_hashes: &HashMap<String, ()>,
+        known_hashes: &HashSet<String>,
     ) -> EntryAction {
         let values = get_tag_values(entry, &ext.tag);
         for value in values {
@@ -163,7 +161,7 @@ impl FeedParser {
                     Ok(h) => h,
                     Err(_) => continue,
                 };
-                if known_hashes.contains_key(&hash) {
+                if known_hashes.contains(&hash) {
                     continue;
                 }
                 let magnet = format!("magnet:?xt=urn:btih:{hash}");
@@ -182,7 +180,7 @@ impl FeedParser {
     fn try_extract_enclosure(
         &self,
         entry: &Entry,
-        known_hashes: &HashMap<String, ()>,
+        known_hashes: &HashSet<String>,
     ) -> EntryAction {
         for link in &entry.links {
             let is_torrent = link
@@ -207,7 +205,7 @@ impl FeedParser {
                         info_hashes: vec![],
                     });
                 }
-                let all_known = hashes.iter().all(|h| known_hashes.contains_key(h));
+                let all_known = hashes.iter().all(|h| known_hashes.contains(h));
                 if all_known {
                     continue; // already have it, try next enclosure
                 }
@@ -227,37 +225,48 @@ impl FeedParser {
     }
 
     /// Build a set of valid GUIDs for cache expiration.
-    pub(crate) fn guid_set(&self) -> HashMap<String, Vec<String>> {
-        self.items.iter().map(|e| (e.id.clone(), vec![])).collect()
-    }
-
-    pub(crate) fn entries(&self) -> &[Entry] {
-        &self.items
+    pub(crate) fn guid_set(&self) -> HashSet<String> {
+        self.items.iter().map(|e| e.id.clone()).collect()
     }
 }
 
 // ── Download .torrent file and extract infohash (async) ─────────────
 
-/// Download a .torrent file from `url`, compute its info-hash.
-pub async fn download_torrent(url: &str) -> Option<Vec<String>> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .ok()?;
+/// Maximum .torrent file size (10 MiB), matches Go version for safety.
+const MAX_TORRENT_SIZE: usize = 10 << 20;
 
+/// Download a .torrent file from `url`, compute its info-hash.
+/// Uses the provided `client` for connection reuse.
+pub async fn download_torrent(client: &reqwest::Client, url: &str) -> Option<Vec<String>> {
     let resp = client.get(url).send().await.ok()?;
-    let bytes = resp.bytes().await.ok()?;
+
+    if !resp.status().is_success() {
+        warn!(%url, status = %resp.status(), "torrent download returned non-2xx");
+        return None;
+    }
+
+    let bytes = match resp.bytes().await {
+        Ok(b) if b.len() <= MAX_TORRENT_SIZE => b,
+        Ok(b) => {
+            warn!(%url, size = b.len(), "torrent file too large");
+            return None;
+        }
+        Err(e) => {
+            warn!(%url, %e, "failed to read torrent body");
+            return None;
+        }
+    };
     extract_infohash(&bytes)
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
+/// Filter keywords are already normalized (t2s + lowercase) at config parse time,
+/// so no extra case conversion is needed here.
 fn all_keywords_match(haystack: &str, keyword_group: &str) -> bool {
     keyword_group.split(',').all(|kw| {
         let kw = kw.trim();
-        kw.is_empty() || haystack.contains(&kw.to_lowercase())
+        kw.is_empty() || haystack.contains(kw)
     })
 }
 
@@ -417,19 +426,26 @@ fn url_percent_decode(s: &str) -> String {
 }
 
 fn base32_decode(s: &str) -> anyhow::Result<Vec<u8>> {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    // 256-byte lookup table: valid base32 chars → 5-bit value, others → 0xFF
+    const INVALID: u8 = 0xFF;
+    let mut table = [INVALID; 256];
+    for (i, &c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".iter().enumerate() {
+        table[c as usize] = i as u8;
+        table[c.to_ascii_lowercase() as usize] = i as u8;
+    }
+
     let mut bits: u64 = 0;
     let mut bit_count: u32 = 0;
     let mut output = Vec::new();
 
-    for &c in s.to_uppercase().as_bytes() {
+    for &c in s.as_bytes() {
         if c == b'=' {
             continue;
         }
-        let val = ALPHABET
-            .iter()
-            .position(|&a| a == c)
-            .ok_or_else(|| anyhow::anyhow!("invalid base32 char: {}", c as char))?;
+        let val = table[c as usize];
+        if val == INVALID {
+            anyhow::bail!("invalid base32 char: {}", c as char);
+        }
         bits = (bits << 5) | val as u64;
         bit_count += 5;
         if bit_count >= 8 {

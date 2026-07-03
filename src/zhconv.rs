@@ -25,5 +25,5 @@ pub fn t2s(text: &str) -> String {
 
 /// Normalize a string: traditional→simplified, then lowercase, then trim.
 pub fn normalize(text: &str) -> String {
-    t2s(&text.to_lowercase()).trim().to_owned()
+    t2s(text).to_lowercase().trim().to_owned()
 }

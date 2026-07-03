@@ -29,7 +29,7 @@ impl DownloaderClient {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
-            .expect("reqwest Client::build");
+            .expect("failed to build HTTP client (TLS backend unavailable?)");
 
         match dl.rpc_type.as_str() {
             "aria2c" => {
@@ -236,62 +236,60 @@ async fn tr_call<T: Serialize>(
     method: &str,
     args: &T,
 ) -> anyhow::Result<serde_json::Value> {
-    let mut attempt = 0u8;
-    loop {
-        attempt += 1;
-        let tag = TR_TAG.fetch_add(1, Ordering::Relaxed);
-        let body = TrRequest {
-            method: method.into(),
-            arguments: args,
-            tag: Some(tag),
-        };
+    let tag = TR_TAG.fetch_add(1, Ordering::Relaxed);
+    let body = TrRequest {
+        method: method.into(),
+        arguments: args,
+        tag: Some(tag),
+    };
 
-        let mut req = client.post(rpc_url).json(&body);
-        if let Some((user, pass)) = auth {
-            req = req.basic_auth(user, Some(pass));
-        }
-        let sid = session_id.lock().unwrap().clone();
-        if let Some(ref sid) = sid {
-            req = req.header("X-Transmission-Session-Id", sid.as_str());
-        }
-
-        let resp = req.send().await.map_err(|e| {
-            anyhow::anyhow!("transmission request ({method}): {e}")
-        })?;
-
-        if resp.status() == reqwest::StatusCode::CONFLICT && attempt == 1 {
-            if let Some(sid) = resp
-                .headers()
-                .get("X-Transmission-Session-Id")
-                .and_then(|v| v.to_str().ok())
-            {
-                *session_id.lock().unwrap() = Some(sid.to_owned());
-                continue;
-            }
-            return Err(anyhow::anyhow!("transmission 409 without session-id"));
-        }
-
-        let status = resp.status();
-        let body_bytes = resp.bytes().await.map_err(|e| {
-            anyhow::anyhow!("transmission response ({method}) read: {e}")
-        })?;
-
-        if !status.is_success() {
-            return Err(anyhow::anyhow!(
-                "transmission ({method}) status {status}"
-            ));
-        }
-
-        let resp: TrResponse = serde_json::from_slice(&body_bytes).map_err(|e| {
-            anyhow::anyhow!("transmission ({method}) decode: {e}")
-        })?;
-
-        if resp.result != "success" {
-            return Err(anyhow::anyhow!("transmission error ({method}): {}", resp.result));
-        }
-
-        return Ok(resp.arguments.unwrap_or(serde_json::Value::Null));
+    let mut req = client.post(rpc_url).json(&body);
+    if let Some((user, pass)) = auth {
+        req = req.basic_auth(user, Some(pass));
     }
+    let sid = session_id.lock().unwrap().clone();
+    if let Some(ref sid) = sid {
+        req = req.header("X-Transmission-Session-Id", sid.as_str());
+    }
+
+    let resp = req.send().await.map_err(|e| {
+        anyhow::anyhow!("transmission request ({method}): {e}")
+    })?;
+
+    // Session-id renewal: 409 on first attempt means we need a new session
+    if resp.status() == reqwest::StatusCode::CONFLICT {
+        if let Some(new_sid) = resp
+            .headers()
+            .get("X-Transmission-Session-Id")
+            .and_then(|v| v.to_str().ok())
+        {
+            *session_id.lock().unwrap() = Some(new_sid.to_owned());
+            // Retry with the new session-id
+            return Box::pin(tr_call(client, rpc_url, session_id, auth, method, args)).await;
+        }
+        return Err(anyhow::anyhow!("transmission 409 without session-id"));
+    }
+
+    let status = resp.status();
+    let body_bytes = resp.bytes().await.map_err(|e| {
+        anyhow::anyhow!("transmission response ({method}) read: {e}")
+    })?;
+
+    if !status.is_success() {
+        return Err(anyhow::anyhow!(
+            "transmission ({method}) status {status}"
+        ));
+    }
+
+    let resp: TrResponse = serde_json::from_slice(&body_bytes).map_err(|e| {
+        anyhow::anyhow!("transmission ({method}) decode: {e}")
+    })?;
+
+    if resp.result != "success" {
+        return Err(anyhow::anyhow!("transmission error ({method}): {}", resp.result));
+    }
+
+    Ok(resp.arguments.unwrap_or(serde_json::Value::Null))
 }
 
 async fn add_transmission(

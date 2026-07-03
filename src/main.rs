@@ -65,7 +65,6 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Reload channel (API writes → file watcher → reload) ─────────
     let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(());
-    let reload_tx2 = reload_tx.clone();
 
     // ── Start web server ────────────────────────────────────────────
     let web_handle = if let Some(addr) = cli.web_listen {
@@ -77,7 +76,6 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 Some(cli.token.clone())
             },
-            reload_tx: reload_tx2,
         };
 
         let web_ui = if cli.web_ui_dir.exists() {
