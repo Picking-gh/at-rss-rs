@@ -108,11 +108,19 @@ impl FeedParser {
 
         // Trick mode: use extracter regex on a specific tag
         if let Some(ext) = &self.extracter {
-            return self.try_extract_trick(entry, ext, known_hashes);
+            let result = self.try_extract_trick(entry, ext, known_hashes);
+            if matches!(result, EntryAction::Skip) {
+                debug!(%title, "extracter did not match, skipping");
+            }
+            return result;
         }
 
         // Normal mode: look at enclosures / media links
-        self.try_extract_enclosure(entry, known_hashes)
+        let result = self.try_extract_enclosure(entry, known_hashes);
+        if matches!(result, EntryAction::Skip) {
+            debug!(%title, links = entry.links.len(), media = entry.media.len(), "no torrent enclosure found, skipping");
+        }
+        result
     }
 
     // ── Filter logic ───────────────────────────────────────────────
@@ -182,46 +190,90 @@ impl FeedParser {
         entry: &Entry,
         known_hashes: &HashSet<String>,
     ) -> EntryAction {
+        // ── Check <enclosure> elements (feed-rs puts them in entry.media) ─
+        for mobj in &entry.media {
+            for mc in &mobj.content {
+                if let Some(ref media_url) = mc.url {
+                    let url = media_url.as_str();
+                    let is_torrent = mc.content_type.as_ref()
+                        .map(|mime| mime.as_str() == "application/x-bittorrent")
+                        .unwrap_or(false)
+                        || url.starts_with("magnet:")
+                        || url.ends_with(".torrent");
+                    if is_torrent {
+                        if let Some(action) = self.handle_torrent_url(url, known_hashes) {
+                            return action;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Also check entry.links (magnet/<link>, explicit type) ──
         for link in &entry.links {
+            // Explicit enclosure type, OR magnet/.torrent URL in <link>
             let is_torrent = link
                 .media_type
                 .as_deref()
                 .map(|mt| mt == "application/x-bittorrent")
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || link.href.starts_with("magnet:")
+                || link.href.ends_with(".torrent");
 
-            if !is_torrent {
-                continue;
-            }
-
-            let url = &link.href;
-
-            // Magnet link → parse infohash inline, no network I/O
-            if let Some(query) = url.strip_prefix("magnet:") {
-                let hashes = parse_magnet(query);
-                if hashes.is_empty() {
-                    info!(%url, "found magnet (no infohash)");
-                    return EntryAction::Ready(TorrentItem {
-                        url: url.clone(),
-                        info_hashes: vec![],
-                    });
+            if is_torrent {
+                if let Some(action) = self.handle_torrent_url(&link.href, known_hashes) {
+                    return action;
                 }
-                let all_known = hashes.iter().all(|h| known_hashes.contains(h));
-                if all_known {
-                    continue; // already have it, try next enclosure
-                }
-                info!(%url, ?hashes, "found magnet");
-                return EntryAction::Ready(TorrentItem {
-                    url: url.clone(),
-                    info_hashes: hashes,
-                });
-            }
-
-            // HTTP(S) .torrent URL → needs async download to compute infohash
-            if url.starts_with("http://") || url.starts_with("https://") {
-                return EntryAction::FetchTorrent { url: url.clone() };
             }
         }
         EntryAction::Skip
+    }
+
+    /// Process a detected torrent URL. Returns `None` if this URL should be
+    /// skipped (known hash), `Some(action)` if it should be acted on.
+    fn handle_torrent_url(
+        &self,
+        url: &str,
+        known_hashes: &HashSet<String>,
+    ) -> Option<EntryAction> {
+        if url.starts_with("magnet:") {
+            let hashes = parse_magnet_url(url);
+            if hashes.is_empty() {
+                info!(%url, "found magnet (no infohash)");
+                return Some(EntryAction::Ready(TorrentItem {
+                    url: url.to_owned(),
+                    info_hashes: vec![],
+                }));
+            }
+            let all_known = hashes.iter().all(|h| known_hashes.contains(h));
+            if all_known {
+                return None; // already have it, skip
+            }
+            info!(%url, ?hashes, "found magnet");
+            return Some(EntryAction::Ready(TorrentItem {
+                url: url.to_owned(),
+                info_hashes: hashes,
+            }));
+        }
+
+        if url.starts_with("http://") || url.starts_with("https://") {
+            // Try to extract an infohash from the URL (e.g. ?hash=xxx patterns)
+            if let Some(hash) = extract_infohash_from_url(url) {
+                if known_hashes.contains(&hash) {
+                    return None;
+                }
+                let magnet = format!("magnet:?xt=urn:btih:{hash}");
+                info!(%url, %magnet, "constructed magnet from URL hash");
+                return Some(EntryAction::Ready(TorrentItem {
+                    url: magnet,
+                    info_hashes: vec![hash],
+                }));
+            }
+            // Otherwise download as .torrent file (may redirect, may be raw bencode)
+            return Some(EntryAction::FetchTorrent { url: url.to_owned() });
+        }
+
+        None
     }
 
     /// Build a set of valid GUIDs for cache expiration.
@@ -293,12 +345,34 @@ fn get_tag_values(entry: &Entry, tag: &str) -> Vec<String> {
     }
 }
 
-fn parse_magnet(query: &str) -> Vec<String> {
+/// Try to extract an infohash from an HTTP URL's query parameters.
+/// Handles patterns like `?r=down&hash=3174b0c7...` (uploadbt, etc.).
+fn extract_infohash_from_url(url_str: &str) -> Option<String> {
+    let parsed = url::Url::parse(url_str).ok()?;
+    for (key, value) in parsed.query_pairs() {
+        if key == "hash" || value.len() == 40 || value.len() == 32 {
+            if let Ok(h) = normalize_infohash(&value) {
+                return Some(h);
+            }
+        }
+    }
+    None
+}
+
+/// Parse infohashes from a magnet URI using proper URL parsing (matches Go's approach).
+fn parse_magnet_url(uri: &str) -> Vec<String> {
+    let parsed = match url::Url::parse(uri) {
+        Ok(u) => u,
+        Err(_) => return Vec::new(),
+    };
     let mut hashes = Vec::new();
-    for part in query.split('&') {
-        if let Some(rest) = part.strip_prefix("xt=urn:btih:") {
-            if let Ok(h) = normalize_infohash(rest) {
-                hashes.push(h);
+    for xt in parsed.query_pairs() {
+        if xt.0 == "xt" {
+            if let Some(hash) = xt.1.strip_prefix("urn:btih:") {
+                // query_pairs already does %-decoding
+                if let Ok(h) = normalize_infohash(hash) {
+                    hashes.push(h);
+                }
             }
         }
     }
