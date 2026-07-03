@@ -7,9 +7,11 @@ mod task;
 mod zhconv;
 
 use cache::Cache;
+use anyhow::Context;
 use clap::Parser;
 use config::load_config;
 use std::{
+    net::{SocketAddr, ToSocketAddrs},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -54,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     // ── Load initial config ─────────────────────────────────────────
+    info!(path = %cli.config.display(), "loading config");
     let tasks = load_config(&cli.config, cli.default_fetch_interval)?;
     if tasks.is_empty() {
         warn!("no tasks configured");
@@ -86,8 +89,10 @@ async fn main() -> anyhow::Result<()> {
         };
 
         let router = api::build_router(state, web_ui);
-        let listener = tokio::net::TcpListener::bind(&addr).await?;
-        info!(%addr, "web server started");
+        let bind_addr = resolve_listen_addr(&addr)?;
+        let listener = tokio::net::TcpListener::bind(&bind_addr).await
+            .map_err(|e| anyhow::anyhow!("failed to bind web server to {bind_addr}: {e}"))?;
+        info!(%bind_addr, "web server started");
         Some(tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, router).await {
                 error!(%e, "web server error");
@@ -210,4 +215,21 @@ async fn watch_config_file(
             }
         }
     }
+}
+
+/// Resolve a listen address like `:8080` or `127.0.0.1:8080` to a `SocketAddr`.
+/// Handles the `:PORT` shorthand (binds all interfaces) without DNS lookup.
+fn resolve_listen_addr(addr: &str) -> anyhow::Result<SocketAddr> {
+    // `:PORT` shorthand — no hostname, no DNS needed
+    if let Some(port_str) = addr.strip_prefix(':') {
+        let port: u16 = port_str
+            .parse()
+            .context("invalid port in listen address")?;
+        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
+    }
+    // Otherwise use standard resolution (handles `ip:port`, `host:port`)
+    addr.to_socket_addrs()
+        .context("failed to resolve listen address")?
+        .next()
+        .context("listen address resolved to zero addresses")
 }
