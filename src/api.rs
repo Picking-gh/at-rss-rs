@@ -245,11 +245,17 @@ async fn update_task(
             if is_preserve(dl.token.as_deref()) {
                 dl.token = existing_dl.token.clone();
             }
-            if is_preserve(dl.username.as_deref()) {
-                dl.username = existing_dl.username.clone();
-            }
-            if is_preserve(dl.password.as_deref()) {
-                dl.password = existing_dl.password.clone();
+            if dl.downloader_type == "transmission" {
+                if is_preserve(dl.username.as_deref()) {
+                    dl.username = existing_dl.username.clone();
+                }
+                if is_preserve(dl.password.as_deref()) {
+                    dl.password = existing_dl.password.clone();
+                }
+            } else {
+                // aria2c doesn't use username/password — never preserve these
+                dl.username = None;
+                dl.password = None;
             }
         }
     }
