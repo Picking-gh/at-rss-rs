@@ -108,19 +108,11 @@ impl FeedParser {
 
         // Trick mode: use extracter regex on a specific tag
         if let Some(ext) = &self.extracter {
-            let result = self.try_extract_trick(entry, ext, known_hashes);
-            if matches!(result, EntryAction::Skip) {
-                debug!(%title, "extracter did not match, skipping");
-            }
-            return result;
+            return self.try_extract_trick(entry, ext, known_hashes);
         }
 
         // Normal mode: look at enclosures / media links
-        let result = self.try_extract_enclosure(entry, known_hashes);
-        if matches!(result, EntryAction::Skip) {
-            debug!(%title, links = entry.links.len(), media = entry.media.len(), "no torrent enclosure found, skipping");
-        }
-        result
+        self.try_extract_enclosure(entry, known_hashes)
     }
 
     // ── Filter logic ───────────────────────────────────────────────
@@ -139,13 +131,15 @@ impl FeedParser {
             }
         }
 
-        // SAFETY: if both include and exclude are empty, match nothing
-        // (prevents accidental mass-download when clearing all keywords).
-        // exclude-only (include empty, exclude non-empty) still works normally:
-        // items are checked against exclude above, non-matching items pass through.
-        // To download everything, omit the filter section entirely (null).
         if filter.include.is_empty() {
-            return filter.exclude.is_empty();
+            return false; // empty include → download everything
+        }
+        // Empty string placeholder = intentional "download nothing" (frontend
+        // sets this when user clears all keywords and chooses safety).
+        // An empty string can never match a real title and cannot be typed in
+        // the Web UI (validated against empty input).
+        if filter.include.len() == 1 && filter.include[0].is_empty() {
+            return true;
         }
         for kw_group in &filter.include {
             if all_keywords_match(&title, kw_group) {
@@ -185,6 +179,7 @@ impl FeedParser {
                 });
             }
         }
+        debug!("extracter did not match, skipping");
         EntryAction::Skip
     }
 
@@ -195,6 +190,7 @@ impl FeedParser {
         entry: &Entry,
         known_hashes: &HashSet<String>,
     ) -> EntryAction {
+        let mut found_enclosure = false;
         // ── Check <enclosure> elements (feed-rs puts them in entry.media) ─
         for mobj in &entry.media {
             for mc in &mobj.content {
@@ -206,6 +202,7 @@ impl FeedParser {
                         || url.starts_with("magnet:")
                         || url.ends_with(".torrent");
                     if is_torrent {
+                        found_enclosure = true;
                         if let Some(action) = self.handle_torrent_url(url, known_hashes) {
                             return action;
                         }
@@ -226,10 +223,16 @@ impl FeedParser {
                 || link.href.ends_with(".torrent");
 
             if is_torrent {
+                found_enclosure = true;
                 if let Some(action) = self.handle_torrent_url(&link.href, known_hashes) {
                     return action;
                 }
             }
+        }
+        if found_enclosure {
+            debug!("torrent enclosure found but hash already known, skipping");
+        } else {
+            debug!("no torrent enclosure found, skipping");
         }
         EntryAction::Skip
     }

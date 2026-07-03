@@ -231,7 +231,10 @@ async fn update_task(
 
     // Preserve credentials from existing config when incoming values are empty.
     // Match by (type, host, port) instead of array index to survive reordering.
-    // Treat None and Some("") as empty (matching Go's `== ""` semantics).
+    // None or "******" = preserve existing. Empty string = clear credential.
+    fn is_preserve(s: Option<&str>) -> bool {
+        s.is_none() || s == Some("******")
+    }
     for dl in incoming.downloaders.iter_mut() {
         let existing_dl = existing.downloaders.iter().find(|ed| {
             ed.downloader_type == dl.downloader_type
@@ -239,13 +242,13 @@ async fn update_task(
                 && ed.port == dl.port
         });
         if let Some(existing_dl) = existing_dl {
-            if dl.token.as_deref().map_or(true, |s| s.is_empty()) {
+            if is_preserve(dl.token.as_deref()) {
                 dl.token = existing_dl.token.clone();
             }
-            if dl.username.as_deref().map_or(true, |s| s.is_empty()) {
+            if is_preserve(dl.username.as_deref()) {
                 dl.username = existing_dl.username.clone();
             }
-            if dl.password.as_deref().map_or(true, |s| s.is_empty()) {
+            if is_preserve(dl.password.as_deref()) {
                 dl.password = existing_dl.password.clone();
             }
         }
