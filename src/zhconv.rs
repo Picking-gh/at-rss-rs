@@ -1,7 +1,7 @@
-/// Traditional → Simplified Chinese character conversion.
-///
-/// Zero dependencies. Uses about ~30KB of static character mapping data.
-/// The mapping table is compiled into a `HashMap` once at first use via `std::sync::LazyLock`.
+//! Traditional → Simplified Chinese character conversion.
+//!
+//! Zero dependencies. Uses about ~30KB of static character mapping data.
+//! The mapping table is compiled into a `HashMap` once at first use via `std::sync::LazyLock`.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;

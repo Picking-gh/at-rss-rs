@@ -190,14 +190,14 @@ async fn watch_config_file(
             _ = cancel.cancelled() => return,
             event = event_rx.recv() => {
                 match event {
+                    // Start debounce timer only if not already running
+                    Some(e) if matches!(e.kind, EventKind::Modify(_)) && debounce.is_none() => {
+                        let mut iv = time::interval(DEBOUNCE);
+                        iv.tick().await; // consume the first immediate tick
+                        debounce = Some(iv);
+                    }
                     Some(e) if matches!(e.kind, EventKind::Modify(_)) => {
-                        if debounce.is_none() {
-                            debounce = Some(time::interval(DEBOUNCE));
-                            // consume the first immediate tick
-                            if let Some(ref mut iv) = debounce {
-                                iv.tick().await;
-                            }
-                        }
+                        // debounce already active, ignore
                     }
                     None => return,
                     _ => {}

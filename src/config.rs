@@ -27,6 +27,7 @@ pub struct TaskConfig {
 /// Accepts either a single feed URL string or an array of feed URL strings.
 #[derive(Debug, Clone, Serialize)]
 #[serde(transparent)]
+#[derive(Default)]
 pub struct OneOrManyStrings(pub Vec<String>);
 
 impl<'de> Deserialize<'de> for OneOrManyStrings {
@@ -61,11 +62,6 @@ impl<'de> Deserialize<'de> for OneOrManyStrings {
     }
 }
 
-impl Default for OneOrManyStrings {
-    fn default() -> Self {
-        Self(Vec::new())
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloaderConfig {

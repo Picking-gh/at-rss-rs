@@ -100,11 +100,9 @@ impl Cache {
         for (guid, hashes) in items {
             let is_new = !entry.items.contains_key(guid);
             let existing = entry.items.entry(guid.clone()).or_default();
-            if overwrite || existing.is_empty() {
-                if is_new || *existing != *hashes {
-                    *existing = hashes.clone();
-                    changed = true;
-                }
+            if (overwrite || existing.is_empty()) && (is_new || *existing != *hashes) {
+                *existing = hashes.clone();
+                changed = true;
             }
         }
         if changed {
@@ -194,7 +192,6 @@ impl Cache {
 ///
 /// Lines starting with `#` are comments and ignored.
 /// This format is human-readable, grep-friendly, and trivial to parse.
-
 fn load_cache_file(path: &Path) -> HashMap<String, FeedCache> {
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
