@@ -4,7 +4,7 @@ use anyhow::Context;
 use feed_rs::model::Entry;
 use regex::Regex;
 use std::collections::HashSet;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 /// Result of processing a feed item: a torrent to be downloaded.
 #[derive(Debug)]
@@ -171,7 +171,7 @@ impl FeedParser {
                     continue;
                 }
                 let magnet = format!("magnet:?xt=urn:btih:{hash}");
-                info!(%magnet, "found magnet (trick)");
+                debug!(?magnet, "found magnet (trick)");
                 return EntryAction::Ready(TorrentItem {
                     url: magnet,
                     info_hashes: vec![hash],
@@ -246,7 +246,7 @@ impl FeedParser {
         if url.starts_with("magnet:") {
             let hashes = parse_magnet_url(url);
             if hashes.is_empty() {
-                info!(%url, "found magnet (no infohash)");
+                debug!(?hashes, "found magnet (no infohash)");
                 return Some(EntryAction::Ready(TorrentItem {
                     url: url.to_owned(),
                     info_hashes: vec![],
@@ -256,7 +256,7 @@ impl FeedParser {
             if all_known {
                 return None; // already have it, skip
             }
-            info!(%url, ?hashes, "found magnet");
+            debug!(?hashes, "found magnet");
             return Some(EntryAction::Ready(TorrentItem {
                 url: url.to_owned(),
                 info_hashes: hashes,
@@ -270,7 +270,7 @@ impl FeedParser {
                     return None;
                 }
                 let magnet = format!("magnet:?xt=urn:btih:{hash}");
-                info!(%url, %magnet, "constructed magnet from URL hash");
+                debug!(?hash, "constructed magnet from URL hash");
                 return Some(EntryAction::Ready(TorrentItem {
                     url: magnet,
                     info_hashes: vec![hash],

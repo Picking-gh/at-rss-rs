@@ -258,7 +258,7 @@ async fn do_fetch(
                             if all_known {
                                 debug!(%url, ?hashes, "torrent hash already known, skipping");
                             } else {
-                                info!(%url, ?hashes, "found torrent");
+                                debug!(%url, ?hashes, "found torrent");
                                 torrents_to_add.push((guid, TorrentItem {
                                     url: url.clone(),
                                     info_hashes: hashes,
@@ -333,7 +333,7 @@ async fn try_add(clients: &[DownloaderClient], torrent: &TorrentItem) -> bool {
     for client in clients {
         match client.add_torrent(&torrent.url).await {
             Ok(()) => {
-                info!(url = %torrent.url, "torrent added");
+                info!("torrent added");
                 return true;
             }
             Err(e) => {
