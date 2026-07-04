@@ -80,6 +80,8 @@ pub struct DownloaderConfig {
     pub password: Option<String>,
     #[serde(rename = "autoCleanUp", skip_serializing_if = "Option::is_none")]
     pub auto_clean_up: Option<bool>,
+    #[serde(rename = "downloadDir", skip_serializing_if = "Option::is_none")]
+    pub download_dir: Option<String>,
 }
 
 /// Mask credentials when serializing for API responses.
@@ -137,6 +139,7 @@ pub struct ParsedDownloader {
     pub username: Option<String>,
     pub password: Option<String>,
     pub auto_clean_up: bool,
+    pub download_dir: Option<String>,
 }
 
 /// Pre-split filter keywords for O(1) evaluation (no split/trim per entry).
@@ -286,6 +289,7 @@ fn parse_downloader(dl: &DownloaderConfig) -> anyhow::Result<ParsedDownloader> {
         username: dl.username.clone().filter(|s| !s.is_empty()),
         password: dl.password.clone().filter(|s| !s.is_empty()),
         auto_clean_up: dl.auto_clean_up.unwrap_or(false),
+        download_dir: dl.download_dir.clone().filter(|s| !s.is_empty()),
     })
 }
 

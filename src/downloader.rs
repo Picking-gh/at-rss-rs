@@ -17,12 +17,14 @@ pub enum DownloaderClient {
         rpc_url: String,
         token_prefix: String,
         client: reqwest::Client,
+        download_dir: Option<String>,
     },
     Transmission {
         rpc_url: String,
         session_id: Mutex<Option<String>>,
         auth: Option<(String, String)>,
         client: reqwest::Client,
+        download_dir: Option<String>,
     },
 }
 
@@ -44,6 +46,7 @@ impl DownloaderClient {
                     rpc_url: dl.rpc_url.clone(),
                     token_prefix,
                     client,
+                    download_dir: dl.download_dir.clone(),
                 }
             }
             "transmission" => {
@@ -58,6 +61,7 @@ impl DownloaderClient {
                     session_id: Mutex::new(None),
                     auth,
                     client,
+                    download_dir: dl.download_dir.clone(),
                 }
             }
             _ => panic!("unknown downloader type: {}", dl.rpc_type),
@@ -70,13 +74,15 @@ impl DownloaderClient {
                 rpc_url,
                 token_prefix,
                 client,
-            } => add_aria2c(client, rpc_url, token_prefix, uri).await,
+                download_dir,
+            } => add_aria2c(client, rpc_url, token_prefix, download_dir, uri).await,
             Self::Transmission {
                 rpc_url,
                 session_id,
                 auth,
                 client,
-            } => add_transmission(client, rpc_url, session_id, auth, uri).await,
+                download_dir,
+            } => add_transmission(client, rpc_url, session_id, auth, download_dir, uri).await,
         }
     }
 
@@ -86,6 +92,7 @@ impl DownloaderClient {
                 rpc_url,
                 token_prefix,
                 client,
+                ..
             } => {
                 let _: Result<serde_json::Value, _> = aria2c_call(
                     client,
@@ -101,6 +108,7 @@ impl DownloaderClient {
                 session_id,
                 auth,
                 client,
+                ..
             } => {
                 transmission_cleanup(client, rpc_url, session_id, auth).await;
             }
@@ -177,14 +185,19 @@ async fn add_aria2c(
     client: &reqwest::Client,
     rpc_url: &str,
     token_prefix: &str,
+    download_dir: &Option<String>,
     uri: &str,
 ) -> anyhow::Result<()> {
+    let mut options = serde_json::Map::new();
+    if let Some(ref dir) = download_dir {
+        options.insert("dir".into(), serde_json::Value::String(dir.clone()));
+    }
     aria2c_call::<serde_json::Value>(
         client,
         rpc_url,
         token_prefix,
         "aria2.addUri",
-        vec![serde_json::json![[uri]], serde_json::json!({})],
+        vec![serde_json::json![[uri]], serde_json::Value::Object(options)],
     )
     .await?;
     Ok(())
@@ -209,6 +222,8 @@ struct TrResponse {
 #[derive(Serialize)]
 struct TrTorrentAdd {
     filename: String,
+    #[serde(rename = "download-dir", skip_serializing_if = "Option::is_none")]
+    download_dir: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -318,6 +333,7 @@ async fn add_transmission(
     rpc_url: &str,
     session_id: &Mutex<Option<String>>,
     auth: &Option<(String, String)>,
+    download_dir: &Option<String>,
     uri: &str,
 ) -> anyhow::Result<()> {
     tr_call(
@@ -328,6 +344,7 @@ async fn add_transmission(
         "torrent-add",
         &TrTorrentAdd {
             filename: uri.to_owned(),
+            download_dir: download_dir.clone(),
         },
     )
     .await?;
