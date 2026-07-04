@@ -237,10 +237,14 @@ async fn do_fetch(
                             }));
                             continue;
                         }
-                        // Empty cached hashes = permanent failure — skip
-                        debug!(%url, "previously failed, skipping");
-                        new_items.insert(guid, vec![]);
-                        continue;
+                        // Empty cached hashes: on reload, re-evaluate (filter may have changed).
+                        // On normal cycle, skip (previously filter-unmatched or permanent failure).
+                        if ignore_processed {
+                            debug!(%url, "previously skipped, skipping");
+                            new_items.insert(guid, vec![]);
+                            continue;
+                        }
+                        // ignore_processed=false → fall through to download_torrent
                     }
                     // Async download .torrent file, compute infohash
                     match feed::download_torrent(&task.http_client, &url).await {
