@@ -13,13 +13,14 @@ use clap::Parser;
 use config::load_config;
 use std::{
     net::{SocketAddr, ToSocketAddrs},
-    path::PathBuf,
+    path::{PathBuf},
     sync::Arc,
     time::Duration,
 };
 use tokio::{signal, sync::Mutex, time};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+use notify::EventKind;
 
 /// RSS feed monitor that auto-pushes torrent/magnet links to downloaders.
 #[derive(Parser)]
@@ -153,16 +154,18 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Watch the config file for writes, debounced by 5 seconds.
+/// Watch the config file's parent directory, debounced by 5 seconds.
+/// Watches the directory (not the file) to survive atomic save (tmp + rename).
 async fn watch_config_file(
     path: PathBuf,
     tx: tokio::sync::watch::Sender<()>,
     cancel: CancellationToken,
 ) {
-    use notify::{EventKind, RecursiveMode, Watcher};
+    use notify::{RecursiveMode, Watcher};
     use tokio::sync::mpsc;
 
     let (event_tx, mut event_rx) = mpsc::channel(16);
+    let file_name = path.file_name().map(|n| n.to_os_string());
 
     let mut watcher = match notify::recommended_watcher(move |event| {
         if let Ok(event) = event {
@@ -176,8 +179,11 @@ async fn watch_config_file(
         }
     };
 
-    if let Err(e) = watcher.watch(&path, RecursiveMode::NonRecursive) {
-        error!(%e, path = %path.display(), "failed to watch config file");
+    // Watch the parent directory, not the file itself.
+    // This survives atomic save (write tmp + rename) which inotify-on-file misses.
+    let watch_dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    if let Err(e) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
+        error!(%e, dir = %watch_dir.display(), "failed to watch config directory");
         return;
     }
 
@@ -191,14 +197,10 @@ async fn watch_config_file(
             _ = cancel.cancelled() => return,
             event = event_rx.recv() => {
                 match event {
-                    // Start debounce timer only if not already running
-                    Some(e) if matches!(e.kind, EventKind::Modify(_)) && debounce.is_none() => {
+                    Some(e) if is_config_change(&e, file_name.as_deref()) && debounce.is_none() => {
                         let mut iv = time::interval(DEBOUNCE);
-                        iv.tick().await; // consume the first immediate tick
+                        iv.tick().await;
                         debounce = Some(iv);
-                    }
-                    Some(e) if matches!(e.kind, EventKind::Modify(_)) => {
-                        // debounce already active, ignore
                     }
                     None => return,
                     _ => {}
@@ -216,6 +218,16 @@ async fn watch_config_file(
             }
         }
     }
+}
+
+/// Check if a filesystem event targets our config file.
+fn is_config_change(event: &notify::Event, file_name: Option<&std::ffi::OsStr>) -> bool {
+    let Some(name) = file_name else { return false };
+    let relevant = matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_));
+    if !relevant {
+        return false;
+    }
+    event.paths.iter().any(|p| p.file_name() == Some(name))
 }
 
 /// Resolve a listen address like `:8080` or `127.0.0.1:8080` to a `SocketAddr`.
