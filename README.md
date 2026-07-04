@@ -47,6 +47,7 @@ my_anime:
   - type: aria2c
     token: "my-secret-token"
     autoCleanUp: true
+    downloadDir: /data/downloads/anime   # optional, downloader default if omitted
   - type: transmission             # fallback
     host: "nas.local"
 
