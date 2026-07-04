@@ -1,4 +1,5 @@
 mod api;
+mod bencode;
 mod cache;
 mod config;
 mod downloader;

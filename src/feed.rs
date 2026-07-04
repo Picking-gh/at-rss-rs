@@ -3,7 +3,6 @@ use crate::zhconv;
 use anyhow::Context;
 use feed_rs::model::Entry;
 use regex::Regex;
-use sha1::{Digest, Sha1};
 use std::collections::HashSet;
 use tracing::{debug, info, warn};
 
@@ -328,7 +327,7 @@ pub async fn download_torrent(client: &reqwest::Client, url: &str) -> Option<Vec
             return None;
         }
     };
-    extract_infohash(&bytes)
+    crate::bencode::extract_infohash(&bytes)
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -397,90 +396,6 @@ fn parse_magnet_url(uri: &str) -> Vec<String> {
         }
     }
     hashes
-}
-
-// ── Bencode parsing ─────────────────────────────────────────────────
-
-fn extract_infohash(data: &[u8]) -> Option<Vec<String>> {
-    let (start, end) = find_info_range(data)?;
-    let info_bytes = &data[start..end];
-    let mut hasher = Sha1::new();
-    hasher.update(info_bytes);
-    Some(vec![hex::encode(hasher.finalize())])
-}
-
-fn find_info_range(data: &[u8]) -> Option<(usize, usize)> {
-    let mut pos = 0;
-    if data.get(pos)? != &b'd' {
-        return None;
-    }
-    pos += 1;
-
-    while pos < data.len() && data[pos] != b'e' {
-        let (key, key_end) = read_bstr(data, pos)?;
-        pos = key_end;
-
-        if key == b"info" {
-            let value_start = pos;
-            let (_, value_end) = skip_bvalue(data, pos)?;
-            return Some((value_start, value_end));
-        } else {
-            let (_, new_pos) = skip_bvalue(data, pos)?;
-            pos = new_pos;
-        }
-    }
-    None
-}
-
-fn read_bstr(data: &[u8], start: usize) -> Option<(&[u8], usize)> {
-    let colon = data[start..].iter().position(|&b| b == b':')?;
-    let len: usize = std::str::from_utf8(&data[start..start + colon])
-        .ok()?
-        .parse()
-        .ok()?;
-    let data_start = start + colon + 1;
-    let data_end = data_start + len;
-    if data_end > data.len() {
-        return None;
-    }
-    Some((&data[data_start..data_end], data_end))
-}
-
-fn skip_bvalue(data: &[u8], start: usize) -> Option<(usize, usize)> {
-    let mut pos = start;
-    match *data.get(pos)? {
-        b'i' => {
-            pos += 1;
-            while pos < data.len() && data[pos] != b'e' {
-                pos += 1;
-            }
-            pos += 1;
-        }
-        b'l' => {
-            pos += 1;
-            while pos < data.len() && data[pos] != b'e' {
-                let (_, new_pos) = skip_bvalue(data, pos)?;
-                pos = new_pos;
-            }
-            pos += 1;
-        }
-        b'd' => {
-            pos += 1;
-            while pos < data.len() && data[pos] != b'e' {
-                let (_, key_end) = read_bstr(data, pos)?;
-                pos = key_end;
-                let (_, val_end) = skip_bvalue(data, pos)?;
-                pos = val_end;
-            }
-            pos += 1;
-        }
-        b'0'..=b'9' => {
-            let (_, str_end) = read_bstr(data, pos)?;
-            pos = str_end;
-        }
-        _ => return None,
-    }
-    Some((pos - start, pos))
 }
 
 fn normalize_infohash(s: &str) -> anyhow::Result<String> {
