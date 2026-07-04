@@ -1,14 +1,15 @@
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+use tokio::{sync::Mutex, task::JoinSet, time};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, error, info, warn};
+
 use crate::{
     cache::Cache,
     config::ParsedTask,
     downloader::DownloaderClient,
     feed::{self, EntryAction, FeedParser, TorrentItem},
 };
-use std::collections::HashMap;
-use std::{sync::Arc, time::Duration};
-use tokio::{sync::Mutex, task::JoinSet, time};
-use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
 
 /// A task ready to run, with pre-created downloader clients.
 struct RunningTask {
@@ -16,7 +17,7 @@ struct RunningTask {
     feeds: Vec<String>,
     downloaders: Vec<DownloaderClient>,
     auto_clean_up: Vec<bool>, // parallel to downloaders
-    filter: Option<crate::config::FilterConfig>,
+    filter: Option<crate::config::ParsedFilterConfig>,
     extracter: Option<crate::config::ExtracterConfig>,
     interval_secs: u64,
     http_client: reqwest::Client,
@@ -84,16 +85,9 @@ impl TaskRunner {
 
 impl From<ParsedTask> for RunningTask {
     fn from(pt: ParsedTask) -> Self {
-        let auto_clean_up: Vec<bool> = pt
-            .downloaders
-            .iter()
-            .map(|d| d.auto_clean_up)
-            .collect();
-        let downloaders: Vec<DownloaderClient> = pt
-            .downloaders
-            .iter()
-            .map(DownloaderClient::new)
-            .collect();
+        let auto_clean_up: Vec<bool> = pt.downloaders.iter().map(|d| d.auto_clean_up).collect();
+        let downloaders: Vec<DownloaderClient> =
+            pt.downloaders.iter().map(DownloaderClient::new).collect();
 
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
@@ -155,9 +149,7 @@ async fn do_fetch(
     ignore_processed: bool,
 ) -> anyhow::Result<()> {
     // ── Phase 1: snapshot cache state (two brief lock acquisitions) ─
-    let cached_hashes = {
-        cache.lock().await.all_info_hashes()
-    };
+    let cached_hashes = { cache.lock().await.all_info_hashes() };
     let feed_cache = {
         let c = cache.lock().await;
         load_feed_cache(&c, task)
@@ -190,10 +182,7 @@ async fn do_fetch(
         };
         feeds_processed += 1;
 
-        let processed = feed_cache
-            .get(feed_url)
-            .cloned()
-            .unwrap_or_default();
+        let processed = feed_cache.get(feed_url).cloned().unwrap_or_default();
 
         let mut new_items: HashMap<String, Vec<String>> = HashMap::new();
         let mut added_count = 0usize;
@@ -216,10 +205,8 @@ async fn do_fetch(
                 }
                 EntryAction::FetchTorrent { url } => {
                     // Check if we already have hashes for this GUID in cache
-                    let cached_hashes = feed_cache
-                        .get(feed_url)
-                        .and_then(|p| p.get(&guid))
-                        .cloned();
+                    let cached_hashes =
+                        feed_cache.get(feed_url).and_then(|p| p.get(&guid)).cloned();
                     if let Some(ref hashes) = cached_hashes {
                         if !hashes.is_empty() {
                             // Already downloaded and hashed — skip re-download
@@ -231,10 +218,13 @@ async fn do_fetch(
                             }
                             // Hash not in known_hashes (unlikely after restart) → use cached hash
                             info!(%url, ?hashes, "using cached torrent hash");
-                            torrents_to_add.push((guid, TorrentItem {
-                                url: url.clone(),
-                                info_hashes: hashes.clone(),
-                            }));
+                            torrents_to_add.push((
+                                guid,
+                                TorrentItem {
+                                    url: url.clone(),
+                                    info_hashes: hashes.clone(),
+                                },
+                            ));
                             continue;
                         }
                         // Empty cached hashes: on reload, re-evaluate (filter may have changed).
@@ -259,10 +249,13 @@ async fn do_fetch(
                                 debug!(%url, ?hashes, "torrent hash already known, skipping");
                             } else {
                                 debug!(%url, ?hashes, "found torrent");
-                                torrents_to_add.push((guid, TorrentItem {
-                                    url: url.clone(),
-                                    info_hashes: hashes,
-                                }));
+                                torrents_to_add.push((
+                                    guid,
+                                    TorrentItem {
+                                        url: url.clone(),
+                                        info_hashes: hashes,
+                                    },
+                                ));
                             }
                         }
                         None => {

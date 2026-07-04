@@ -1,10 +1,14 @@
-use crate::config::{ExtracterConfig, FilterConfig};
-use crate::zhconv;
+use std::collections::HashSet;
+
 use anyhow::Context;
 use feed_rs::model::Entry;
 use regex::Regex;
-use std::collections::HashSet;
 use tracing::{debug, warn};
+
+use crate::{
+    config::{ExtracterConfig, ParsedFilterConfig},
+    zhconv,
+};
 
 /// Result of processing a feed item: a torrent to be downloaded.
 #[derive(Debug)]
@@ -28,7 +32,7 @@ pub enum EntryAction {
 /// Fetches and parses an RSS/Atom feed, then processes items.
 pub struct FeedParser {
     pub(crate) items: Vec<Entry>,
-    filter: Option<FilterConfig>,
+    filter: Option<ParsedFilterConfig>,
     extracter: Option<ParsedExtracter>,
 }
 
@@ -42,7 +46,7 @@ impl FeedParser {
     pub async fn fetch(
         feed_url: &str,
         client: &reqwest::Client,
-        filter: Option<FilterConfig>,
+        filter: Option<ParsedFilterConfig>,
         extracter: Option<ExtracterConfig>,
     ) -> anyhow::Result<Option<Self>> {
         let resp = match client.get(feed_url).send().await {
@@ -88,11 +92,7 @@ impl FeedParser {
 
     /// Evaluate a single entry synchronously (no network I/O).
     /// Returns `EntryAction::FetchTorrent` for .torrent URLs that need async download.
-    pub fn evaluate_entry(
-        &self,
-        entry: &Entry,
-        known_hashes: &HashSet<String>,
-    ) -> EntryAction {
+    pub fn evaluate_entry(&self, entry: &Entry, known_hashes: &HashSet<String>) -> EntryAction {
         let title = entry
             .title
             .as_ref()
@@ -184,18 +184,16 @@ impl FeedParser {
 
     // ── Enclosure mode ──────────────────────────────────────────────
 
-    fn try_extract_enclosure(
-        &self,
-        entry: &Entry,
-        known_hashes: &HashSet<String>,
-    ) -> EntryAction {
+    fn try_extract_enclosure(&self, entry: &Entry, known_hashes: &HashSet<String>) -> EntryAction {
         let mut found_enclosure = false;
         // ── Check <enclosure> elements (feed-rs puts them in entry.media) ─
         for mobj in &entry.media {
             for mc in &mobj.content {
                 if let Some(ref media_url) = mc.url {
                     let url = media_url.as_str();
-                    let is_torrent = mc.content_type.as_ref()
+                    let is_torrent = mc
+                        .content_type
+                        .as_ref()
                         .map(|mime| mime.as_str() == "application/x-bittorrent")
                         .unwrap_or(false)
                         || url.starts_with("magnet:")
@@ -238,11 +236,7 @@ impl FeedParser {
 
     /// Process a detected torrent URL. Returns `None` if this URL should be
     /// skipped (known hash), `Some(action)` if it should be acted on.
-    fn handle_torrent_url(
-        &self,
-        url: &str,
-        known_hashes: &HashSet<String>,
-    ) -> Option<EntryAction> {
+    fn handle_torrent_url(&self, url: &str, known_hashes: &HashSet<String>) -> Option<EntryAction> {
         if url.starts_with("magnet:") {
             let hashes = parse_magnet_url(url);
             if hashes.is_empty() {
@@ -277,7 +271,9 @@ impl FeedParser {
                 }));
             }
             // Otherwise download as .torrent file (may redirect, may be raw bencode)
-            return Some(EntryAction::FetchTorrent { url: url.to_owned() });
+            return Some(EntryAction::FetchTorrent {
+                url: url.to_owned(),
+            });
         }
 
         None
@@ -334,11 +330,10 @@ pub async fn download_torrent(client: &reqwest::Client, url: &str) -> Option<Vec
 
 /// Filter keywords are already normalized (t2s + lowercase) at config parse time,
 /// so no extra case conversion is needed here.
-fn all_keywords_match(haystack: &str, keyword_group: &str) -> bool {
-    keyword_group.split(',').all(|kw| {
-        let kw = kw.trim();
-        kw.is_empty() || haystack.contains(kw)
-    })
+fn all_keywords_match(haystack: &str, keywords: &[String]) -> bool {
+    keywords
+        .iter()
+        .all(|kw| kw.is_empty() || haystack.contains(kw.as_str()))
 }
 
 fn get_tag_values(entry: &Entry, tag: &str) -> Vec<String> {

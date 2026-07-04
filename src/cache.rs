@@ -1,4 +1,3 @@
-use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -7,6 +6,8 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
+
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 /// Data stored for each feed URL.
@@ -90,12 +91,13 @@ impl Cache {
         if items.is_empty() {
             return;
         }
-        let entry = self.data.entry(feed_url.to_owned()).or_insert_with(|| {
-            FeedCache {
+        let entry = self
+            .data
+            .entry(feed_url.to_owned())
+            .or_insert_with(|| FeedCache {
                 items: HashMap::new(),
                 timestamp: now_secs(),
-            }
-        });
+            });
         let mut changed = false;
         for (guid, hashes) in items {
             let is_new = !entry.items.contains_key(guid);
@@ -240,16 +242,14 @@ fn load_cache_file(path: &Path) -> HashMap<String, FeedCache> {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_owned())
             .collect();
-        let timestamp: u64 = fields
-            .next()
-            .unwrap_or("0")
-            .parse()
-            .unwrap_or(0);
+        let timestamp: u64 = fields.next().unwrap_or("0").parse().unwrap_or(0);
 
-        let entry = data.entry(feed_url.to_owned()).or_insert_with(|| FeedCache {
-            items: HashMap::new(),
-            timestamp: 0,
-        });
+        let entry = data
+            .entry(feed_url.to_owned())
+            .or_insert_with(|| FeedCache {
+                items: HashMap::new(),
+                timestamp: 0,
+            });
         entry.items.insert(guid.to_owned(), hashes);
         if timestamp > entry.timestamp {
             entry.timestamp = timestamp;
@@ -259,7 +259,10 @@ fn load_cache_file(path: &Path) -> HashMap<String, FeedCache> {
     if errors > 0 {
         warn!(errors, path = %path.display(), "skipped malformed cache lines");
     }
-    info!(entries = data.values().map(|fc| fc.items.len()).sum::<usize>(), "loaded cache from text format");
+    info!(
+        entries = data.values().map(|fc| fc.items.len()).sum::<usize>(),
+        "loaded cache from text format"
+    );
 
     data
 }
@@ -273,7 +276,10 @@ fn save_cache_file(path: &Path, data: &HashMap<String, FeedCache>) -> anyhow::Re
     let mut file = std::fs::File::create(&tmp)?;
 
     writeln!(file, "# at-rss cache v2")?;
-    writeln!(file, "# Format: feed_url\\tguid\\thash1,hash2,...\\ttimestamp_unix")?;
+    writeln!(
+        file,
+        "# Format: feed_url\\tguid\\thash1,hash2,...\\ttimestamp_unix"
+    )?;
 
     // Sort by feed_url for stable output (diff-friendly)
     let mut feeds: Vec<_> = data.iter().collect();
@@ -310,12 +316,10 @@ fn save_cache_file(path: &Path, data: &HashMap<String, FeedCache>) -> anyhow::Re
 /// Load the old JSON format for one-time migration.
 fn load_json_cache(path: &Path) -> HashMap<String, FeedCache> {
     match std::fs::read_to_string(path) {
-        Ok(contents) => {
-            serde_json::from_str(&contents).unwrap_or_else(|e| {
-                warn!("failed to parse JSON cache during migration: {e}");
-                HashMap::new()
-            })
-        }
+        Ok(contents) => serde_json::from_str(&contents).unwrap_or_else(|e| {
+            warn!("failed to parse JSON cache during migration: {e}");
+            HashMap::new()
+        }),
         Err(e) => {
             warn!("failed to read JSON cache for migration: {e}");
             HashMap::new()

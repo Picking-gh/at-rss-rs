@@ -1,4 +1,8 @@
-use crate::config::{self, Config};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
 use axum::{
     body::Body,
     extract::{Path, State},
@@ -8,10 +12,8 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+
+use crate::config::{self, Config};
 
 // ── Shared state ────────────────────────────────────────────────────
 
@@ -35,9 +37,7 @@ pub fn build_router(state: ApiState, web_ui_dir: Option<PathBuf>) -> Router {
     if let Some(ui_dir) = web_ui_dir {
         // Serve static files + SPA fallback
         let spa_state = SpaState { ui_dir };
-        let spa = Router::new()
-            .fallback(serve_spa)
-            .with_state(spa_state);
+        let spa = Router::new().fallback(serve_spa).with_state(spa_state);
 
         spa.merge(api)
             .layer(axum::middleware::from_fn_with_state(
@@ -47,7 +47,10 @@ pub fn build_router(state: ApiState, web_ui_dir: Option<PathBuf>) -> Router {
             .with_state(state)
     } else {
         Router::new()
-            .route("/", get(|| async { "at-rss API is running. No Web UI configured.\n" }))
+            .route(
+                "/",
+                get(|| async { "at-rss API is running. No Web UI configured.\n" }),
+            )
             .merge(api)
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
@@ -69,7 +72,11 @@ async fn serve_spa(State(spa): State<SpaState>, uri: Uri, _req: Request<Body>) -
         spa.ui_dir.join("index.html")
     } else {
         // Prevent directory traversal
-        let clean = path_str.split('/').filter(|s| !s.is_empty() && *s != "..").collect::<Vec<_>>().join("/");
+        let clean = path_str
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != "..")
+            .collect::<Vec<_>>()
+            .join("/");
         spa.ui_dir.join(&clean)
     };
 
@@ -129,10 +136,16 @@ async fn auth_middleware(
                 .and_then(|v| v.strip_prefix("Bearer "));
 
             if auth.is_none() {
-                return Ok((StatusCode::UNAUTHORIZED, "Unauthorized: Missing or invalid Authorization header").into_response());
+                return Ok((
+                    StatusCode::UNAUTHORIZED,
+                    "Unauthorized: Missing or invalid Authorization header",
+                )
+                    .into_response());
             }
             if auth != Some(token.as_str()) {
-                return Ok((StatusCode::UNAUTHORIZED, "Unauthorized: Invalid token").into_response());
+                return Ok(
+                    (StatusCode::UNAUTHORIZED, "Unauthorized: Invalid token").into_response()
+                );
             }
         }
     }
@@ -175,7 +188,9 @@ async fn create_task(
         return Err(AppError::bad_request("Task name cannot be empty"));
     }
     if req.config.downloaders.is_empty() {
-        return Err(AppError::bad_request("Task must have at least one downloader"));
+        return Err(AppError::bad_request(
+            "Task must have at least one downloader",
+        ));
     }
     if req.config.feeds.0.is_empty() {
         return Err(AppError::bad_request("Task must have at least one feed"));
@@ -216,7 +231,9 @@ async fn update_task(
     Json(mut incoming): Json<crate::config::TaskConfig>,
 ) -> Result<Json<crate::config::TaskConfig>, AppError> {
     if incoming.downloaders.is_empty() {
-        return Err(AppError::bad_request("Task must have at least one downloader"));
+        return Err(AppError::bad_request(
+            "Task must have at least one downloader",
+        ));
     }
     if incoming.feeds.0.is_empty() {
         return Err(AppError::bad_request("Task must have at least one feed"));
@@ -237,9 +254,7 @@ async fn update_task(
     }
     for dl in incoming.downloaders.iter_mut() {
         let existing_dl = existing.downloaders.iter().find(|ed| {
-            ed.downloader_type == dl.downloader_type
-                && ed.host == dl.host
-                && ed.port == dl.port
+            ed.downloader_type == dl.downloader_type && ed.host == dl.host && ed.port == dl.port
         });
         if let Some(existing_dl) = existing_dl {
             if is_preserve(dl.token.as_deref()) {
@@ -293,13 +308,22 @@ struct AppError {
 
 impl AppError {
     fn bad_request(msg: impl Into<String>) -> Self {
-        Self { message: msg.into(), status: StatusCode::BAD_REQUEST }
+        Self {
+            message: msg.into(),
+            status: StatusCode::BAD_REQUEST,
+        }
     }
     fn not_found(msg: impl Into<String>) -> Self {
-        Self { message: msg.into(), status: StatusCode::NOT_FOUND }
+        Self {
+            message: msg.into(),
+            status: StatusCode::NOT_FOUND,
+        }
     }
     fn conflict(msg: impl Into<String>) -> Self {
-        Self { message: msg.into(), status: StatusCode::CONFLICT }
+        Self {
+            message: msg.into(),
+            status: StatusCode::CONFLICT,
+        }
     }
 }
 

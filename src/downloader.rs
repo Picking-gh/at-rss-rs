@@ -1,5 +1,3 @@
-use crate::config::ParsedDownloader;
-use serde::{Deserialize, Serialize};
 use std::{
     sync::{
         atomic::{AtomicI64, Ordering},
@@ -7,7 +5,11 @@ use std::{
     },
     time::Duration,
 };
+
+use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
+
+use crate::config::ParsedDownloader;
 
 /// A pooled downloader client. Created once per task reload, reused across all calls.
 pub enum DownloaderClient {
@@ -85,9 +87,14 @@ impl DownloaderClient {
                 token_prefix,
                 client,
             } => {
-                let _: Result<serde_json::Value, _> =
-                    aria2c_call(client, rpc_url, token_prefix, "aria2.purgeDownloadResult", vec![])
-                        .await;
+                let _: Result<serde_json::Value, _> = aria2c_call(
+                    client,
+                    rpc_url,
+                    token_prefix,
+                    "aria2.purgeDownloadResult",
+                    vec![],
+                )
+                .await;
             }
             Self::Transmission {
                 rpc_url,
@@ -149,12 +156,17 @@ async fn aria2c_call<T: serde::de::DeserializeOwned>(
         .await
         .map_err(|e| anyhow::anyhow!("aria2c request ({method}): {e}"))?;
 
-    let body: Aria2Response = resp.json().await.map_err(|e| {
-        anyhow::anyhow!("aria2c response ({method}) decode: {e}")
-    })?;
+    let body: Aria2Response = resp
+        .json()
+        .await
+        .map_err(|e| anyhow::anyhow!("aria2c response ({method}) decode: {e}"))?;
 
     if let Some(err) = body.error {
-        return Err(anyhow::anyhow!("aria2c error ({}): {}", method, err.message));
+        return Err(anyhow::anyhow!(
+            "aria2c error ({}): {}",
+            method,
+            err.message
+        ));
     }
 
     serde_json::from_value(body.result.unwrap_or(serde_json::Value::Null))
@@ -255,9 +267,10 @@ async fn tr_call<T: Serialize>(
             req = req.header("X-Transmission-Session-Id", sid.as_str());
         }
 
-        let resp = req.send().await.map_err(|e| {
-            anyhow::anyhow!("transmission request ({method}): {e}")
-        })?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("transmission request ({method}): {e}"))?;
 
         // Session-id renewal: 409 means we need a new session (attempt 0 only)
         if resp.status() == reqwest::StatusCode::CONFLICT && attempt == 0 {
@@ -273,28 +286,31 @@ async fn tr_call<T: Serialize>(
         }
 
         let status = resp.status();
-        let body_bytes = resp.bytes().await.map_err(|e| {
-            anyhow::anyhow!("transmission response ({method}) read: {e}")
-        })?;
+        let body_bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| anyhow::anyhow!("transmission response ({method}) read: {e}"))?;
 
         if !status.is_success() {
-            return Err(anyhow::anyhow!(
-                "transmission ({method}) status {status}"
-            ));
+            return Err(anyhow::anyhow!("transmission ({method}) status {status}"));
         }
 
-        let resp: TrResponse = serde_json::from_slice(&body_bytes).map_err(|e| {
-            anyhow::anyhow!("transmission ({method}) decode: {e}")
-        })?;
+        let resp: TrResponse = serde_json::from_slice(&body_bytes)
+            .map_err(|e| anyhow::anyhow!("transmission ({method}) decode: {e}"))?;
 
         if resp.result != "success" {
-            return Err(anyhow::anyhow!("transmission error ({method}): {}", resp.result));
+            return Err(anyhow::anyhow!(
+                "transmission error ({method}): {}",
+                resp.result
+            ));
         }
 
         return Ok(resp.arguments.unwrap_or(serde_json::Value::Null));
     }
 
-    Err(anyhow::anyhow!("transmission ({method}): too many 409 retries"))
+    Err(anyhow::anyhow!(
+        "transmission ({method}): too many 409 retries"
+    ))
 }
 
 async fn add_transmission(

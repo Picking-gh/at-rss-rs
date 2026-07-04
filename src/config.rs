@@ -1,10 +1,8 @@
-use crate::zhconv;
+use std::{collections::HashMap, fmt, path::Path};
+
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashMap,
-    fmt,
-    path::Path,
-};
+
+use crate::zhconv;
 
 // ── YAML config structs ────────────────────────────────────────────
 
@@ -62,7 +60,6 @@ impl<'de> Deserialize<'de> for OneOrManyStrings {
     }
 }
 
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloaderConfig {
     #[serde(rename = "type")]
@@ -106,7 +103,11 @@ impl TaskConfig {
     /// Return a copy with all downloader credentials masked.
     pub fn mask_credentials(&self) -> Self {
         let mut masked = self.clone();
-        masked.downloaders = self.downloaders.iter().map(|d| d.mask_credentials()).collect();
+        masked.downloaders = self
+            .downloaders
+            .iter()
+            .map(|d| d.mask_credentials())
+            .collect();
         masked
     }
 }
@@ -138,13 +139,20 @@ pub struct ParsedDownloader {
     pub auto_clean_up: bool,
 }
 
+/// Pre-split filter keywords for O(1) evaluation (no split/trim per entry).
+#[derive(Debug, Clone)]
+pub struct ParsedFilterConfig {
+    pub include: Vec<Vec<String>>,
+    pub exclude: Vec<Vec<String>>,
+}
+
 /// A fully parsed task ready to be run.
 #[derive(Debug, Clone)]
 pub struct ParsedTask {
     pub name: String,
     pub feeds: Vec<String>,
     pub downloaders: Vec<ParsedDownloader>,
-    pub filter: Option<FilterConfig>,
+    pub filter: Option<ParsedFilterConfig>,
     pub extracter: Option<ExtracterConfig>,
     pub interval_secs: u64,
 }
@@ -187,11 +195,7 @@ pub fn load_config(path: &Path, cli_interval_min: u64) -> anyhow::Result<Vec<Par
     Ok(tasks)
 }
 
-fn parse_task(
-    name: String,
-    tc: TaskConfig,
-    cli_interval_min: u64,
-) -> anyhow::Result<ParsedTask> {
+fn parse_task(name: String, tc: TaskConfig, cli_interval_min: u64) -> anyhow::Result<ParsedTask> {
     let interval_min = tc.interval.unwrap_or(0);
     let interval_min = if interval_min > 0 {
         interval_min
@@ -208,10 +212,10 @@ fn parse_task(
         .collect::<anyhow::Result<_>>()
         .map_err(|e| anyhow::anyhow!("task {name:?}: {e}"))?;
 
-    // Normalize filter keywords: lowercase + traditional→simplified
-    let filter = tc.filter.map(|f| FilterConfig {
-        include: f.include.into_iter().map(|kw| zhconv::normalize(&kw)).collect(),
-        exclude: f.exclude.into_iter().map(|kw| zhconv::normalize(&kw)).collect(),
+    // Normalize filter keywords: lowercase + traditional→simplified, pre-split groups
+    let filter = tc.filter.map(|f| ParsedFilterConfig {
+        include: split_filter_keywords(&f.include),
+        exclude: split_filter_keywords(&f.exclude),
     });
 
     Ok(ParsedTask {
@@ -250,13 +254,17 @@ fn parse_downloader(dl: &DownloaderConfig) -> anyhow::Result<ParsedDownloader> {
         }
     });
 
-    let rpc_path = dl.rpc_path.as_deref().filter(|s| !s.is_empty()).unwrap_or_else(|| {
-        if rpc_type == "aria2c" {
-            DEFAULT_ARIA2C_RPC_PATH
-        } else {
-            DEFAULT_TRANSMISSION_RPC_PATH
-        }
-    });
+    let rpc_path = dl
+        .rpc_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if rpc_type == "aria2c" {
+                DEFAULT_ARIA2C_RPC_PATH
+            } else {
+                DEFAULT_TRANSMISSION_RPC_PATH
+            }
+        });
 
     let rpc_path = if rpc_path.starts_with('/') {
         rpc_path.to_owned()
@@ -288,6 +296,22 @@ pub fn read_config_raw(path: &Path) -> anyhow::Result<Config> {
     let yaml = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("failed to read config: {}", e))?;
     serde_yaml::from_str(&yaml).map_err(|e| anyhow::anyhow!("failed to parse config: {}", e))
+}
+
+/// Normalize and pre-split keyword groups (comma-separated strings → Vec<Vec<String>>).
+/// Each group is t2s + lowered + split + trimmed. Done once at parse time to avoid
+/// repeated split/trim on every feed entry evaluation.
+fn split_filter_keywords(groups: &[String]) -> Vec<Vec<String>> {
+    groups
+        .iter()
+        .map(|kw| {
+            zhconv::normalize(kw)
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .collect()
 }
 
 /// Write a `Config` map back to the YAML file atomically (tmp + rename).

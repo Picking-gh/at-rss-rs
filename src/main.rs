@@ -7,27 +7,33 @@ mod feed;
 mod task;
 mod zhconv;
 
-use cache::Cache;
-use anyhow::Context;
-use clap::Parser;
-use config::load_config;
 use std::{
     net::{SocketAddr, ToSocketAddrs},
-    path::{PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
+
+use anyhow::Context;
+use cache::Cache;
+use clap::Parser;
+use config::load_config;
+use notify::EventKind;
 use tokio::{signal, sync::Mutex, time};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
-use notify::EventKind;
 
 /// RSS feed monitor that auto-pushes torrent/magnet links to downloaders.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
     /// Config file path
-    #[arg(short, long = "conf", visible_alias = "config", default_value = "at-rss.conf")]
+    #[arg(
+        short,
+        long = "conf",
+        visible_alias = "config",
+        default_value = "at-rss.conf"
+    )]
     config: PathBuf,
 
     /// Listen address for the web UI/API (e.g., ':8080')
@@ -50,9 +56,7 @@ struct Cli {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            std::env::var("RUST_LOG").unwrap_or_else(|_| "at_rss=info".into()),
-        )
+        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "at_rss=info".into()))
         .init();
 
     let cli = Cli::parse();
@@ -92,7 +96,8 @@ async fn main() -> anyhow::Result<()> {
 
         let router = api::build_router(state, web_ui);
         let bind_addr = resolve_listen_addr(&addr)?;
-        let listener = tokio::net::TcpListener::bind(&bind_addr).await
+        let listener = tokio::net::TcpListener::bind(&bind_addr)
+            .await
             .map_err(|e| anyhow::anyhow!("failed to bind web server to {bind_addr}: {e}"))?;
         info!(%bind_addr, "web server started");
         Some(tokio::spawn(async move {
@@ -181,7 +186,10 @@ async fn watch_config_file(
 
     // Watch the parent directory, not the file itself.
     // This survives atomic save (write tmp + rename) which inotify-on-file misses.
-    let watch_dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let watch_dir = path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
     if let Err(e) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
         error!(%e, dir = %watch_dir.display(), "failed to watch config directory");
         return;
@@ -235,9 +243,7 @@ fn is_config_change(event: &notify::Event, file_name: Option<&std::ffi::OsStr>) 
 fn resolve_listen_addr(addr: &str) -> anyhow::Result<SocketAddr> {
     // `:PORT` shorthand — no hostname, no DNS needed
     if let Some(port_str) = addr.strip_prefix(':') {
-        let port: u16 = port_str
-            .parse()
-            .context("invalid port in listen address")?;
+        let port: u16 = port_str.parse().context("invalid port in listen address")?;
         return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
     }
     // Otherwise use standard resolution (handles `ip:port`, `host:port`)
