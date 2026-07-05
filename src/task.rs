@@ -247,6 +247,7 @@ async fn do_fetch(
                             let all_known = hashes.iter().all(|h| known_hashes.contains(h));
                             if all_known {
                                 debug!(%url, ?hashes, "torrent hash already known, skipping");
+                                new_items.insert(guid, hashes);
                             } else {
                                 debug!(%url, ?hashes, "found torrent");
                                 torrents_to_add.push((
@@ -264,11 +265,12 @@ async fn do_fetch(
                         }
                     }
                 }
-                EntryAction::Skip => {
+                EntryAction::Skip(known_hashes) => {
                     // Item was evaluated and skipped (filter, no enclosure, known hash).
-                    // Cache to avoid re-evaluation on next cycle.
-                    // On config reload, ignore_processed=false re-evaluates everything.
-                    new_items.insert(guid, vec![]);
+                    // known_hashes may be non-empty when magnet/enclosure hashes were
+                    // found but already known globally — store them to avoid
+                    // re-evaluation on subsequent cycles.
+                    new_items.insert(guid, known_hashes);
                 }
             }
         }

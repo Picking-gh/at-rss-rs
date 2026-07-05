@@ -26,6 +26,19 @@ pub enum EntryAction {
     /// The caller should call `download_torrent()` and then check dedup.
     FetchTorrent { url: String },
     /// Item was skipped (filters, already processed, or no torrent found).
+    /// The Vec carries any info-hashes that were discovered but already known
+    /// globally — stored to prevent re-evaluation on subsequent cycles.
+    Skip(Vec<String>),
+}
+
+/// Outcome of processing one torrent/magnet URL within an entry.
+enum UrlResult {
+    /// Actionable: proceed with Ready or FetchTorrent.
+    Act(EntryAction),
+    /// Info-hashes that are already known globally; should be recorded in
+    /// cache but don't require action now.
+    Known(Vec<String>),
+    /// Not a usable torrent URL.
     Skip,
 }
 
@@ -100,7 +113,7 @@ impl FeedParser {
             .unwrap_or_default();
 
         if self.should_skip(&title) {
-            return EntryAction::Skip;
+            return EntryAction::Skip(vec![]);
         }
 
         debug!(%title, "evaluating item");
@@ -179,13 +192,14 @@ impl FeedParser {
             }
         }
         debug!("extracter did not match, skipping");
-        EntryAction::Skip
+        EntryAction::Skip(vec![])
     }
 
     // ── Enclosure mode ──────────────────────────────────────────────
 
     fn try_extract_enclosure(&self, entry: &Entry, known_hashes: &HashSet<String>) -> EntryAction {
         let mut found_enclosure = false;
+        let mut known_hashes_acc: Vec<String> = Vec::new();
         // ── Check <enclosure> elements (feed-rs puts them in entry.media) ─
         for mobj in &entry.media {
             for mc in &mobj.content {
@@ -200,8 +214,10 @@ impl FeedParser {
                         || url.ends_with(".torrent");
                     if is_torrent {
                         found_enclosure = true;
-                        if let Some(action) = self.handle_torrent_url(url, known_hashes) {
-                            return action;
+                        match self.handle_torrent_url(url, known_hashes) {
+                            UrlResult::Act(action) => return action,
+                            UrlResult::Known(hashes) => known_hashes_acc.extend(hashes),
+                            UrlResult::Skip => {}
                         }
                     }
                 }
@@ -221,8 +237,10 @@ impl FeedParser {
 
             if is_torrent {
                 found_enclosure = true;
-                if let Some(action) = self.handle_torrent_url(&link.href, known_hashes) {
-                    return action;
+                match self.handle_torrent_url(&link.href, known_hashes) {
+                    UrlResult::Act(action) => return action,
+                    UrlResult::Known(hashes) => known_hashes_acc.extend(hashes),
+                    UrlResult::Skip => {}
                 }
             }
         }
@@ -231,27 +249,26 @@ impl FeedParser {
         } else {
             debug!("no torrent enclosure found, skipping");
         }
-        EntryAction::Skip
+        EntryAction::Skip(known_hashes_acc)
     }
 
-    /// Process a detected torrent URL. Returns `None` if this URL should be
-    /// skipped (known hash), `Some(action)` if it should be acted on.
-    fn handle_torrent_url(&self, url: &str, known_hashes: &HashSet<String>) -> Option<EntryAction> {
+    /// Process a detected torrent URL.
+    fn handle_torrent_url(&self, url: &str, known_hashes: &HashSet<String>) -> UrlResult {
         if url.starts_with("magnet:") {
             let hashes = parse_magnet_url(url);
             if hashes.is_empty() {
                 debug!(?hashes, "found magnet (no infohash)");
-                return Some(EntryAction::Ready(TorrentItem {
+                return UrlResult::Act(EntryAction::Ready(TorrentItem {
                     url: url.to_owned(),
                     info_hashes: vec![],
                 }));
             }
             let all_known = hashes.iter().all(|h| known_hashes.contains(h));
             if all_known {
-                return None; // already have it, skip
+                return UrlResult::Known(hashes);
             }
             debug!(?hashes, "found magnet");
-            return Some(EntryAction::Ready(TorrentItem {
+            return UrlResult::Act(EntryAction::Ready(TorrentItem {
                 url: url.to_owned(),
                 info_hashes: hashes,
             }));
@@ -261,22 +278,22 @@ impl FeedParser {
             // Try to extract an infohash from the URL (e.g. ?hash=xxx patterns)
             if let Some(hash) = extract_infohash_from_url(url) {
                 if known_hashes.contains(&hash) {
-                    return None;
+                    return UrlResult::Known(vec![hash]);
                 }
                 let magnet = format!("magnet:?xt=urn:btih:{hash}");
                 debug!(?hash, "constructed magnet from URL hash");
-                return Some(EntryAction::Ready(TorrentItem {
+                return UrlResult::Act(EntryAction::Ready(TorrentItem {
                     url: magnet,
                     info_hashes: vec![hash],
                 }));
             }
             // Otherwise download as .torrent file (may redirect, may be raw bencode)
-            return Some(EntryAction::FetchTorrent {
+            return UrlResult::Act(EntryAction::FetchTorrent {
                 url: url.to_owned(),
             });
         }
 
-        None
+        UrlResult::Skip
     }
 
     /// Build a set of valid GUIDs for cache expiration.
