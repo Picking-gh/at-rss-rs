@@ -69,17 +69,12 @@ impl Cache {
         Ok(cache)
     }
 
-    /// Get a snapshot of items for a feed URL (non-empty info-hash entries only).
+    /// Get all cached items for a feed URL (including empty-hash entries which
+    /// indicate previously processed/skipped items).
     pub fn get(&self, feed_url: &str) -> HashMap<String, Vec<String>> {
         self.data
             .get(feed_url)
-            .map(|fc| {
-                fc.items
-                    .iter()
-                    .filter(|(_, hashes)| !hashes.is_empty())
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            })
+            .map(|fc| fc.items.clone())
             .unwrap_or_default()
     }
 
