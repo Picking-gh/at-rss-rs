@@ -940,6 +940,13 @@ h4 {
   z-index: 1000;
 }
 
+/* Disable custom tooltips on small icon buttons — the built-in
+   browser tooltip (title attribute default behavior) is sufficient. */
+.icon-button[title]:hover::after,
+.icon-button[title]:hover::before {
+    display: none;
+}
+
 /* --- Tab System --- */
 .tab-container {
   display: flex;
