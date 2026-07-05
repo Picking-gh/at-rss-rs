@@ -170,6 +170,7 @@ impl FeedParser {
         known_hashes: &HashSet<String>,
     ) -> EntryAction {
         let values = get_tag_values(entry, &ext.tag);
+        let mut known_hashes_acc: Vec<String> = Vec::new();
         for value in values {
             if let Some(caps) = ext.re.captures(&value) {
                 let matched = match caps.get(1) {
@@ -181,6 +182,7 @@ impl FeedParser {
                     Err(_) => continue,
                 };
                 if known_hashes.contains(&hash) {
+                    known_hashes_acc.push(hash);
                     continue;
                 }
                 let magnet = format!("magnet:?xt=urn:btih:{hash}");
@@ -192,7 +194,7 @@ impl FeedParser {
             }
         }
         debug!("extracter did not match, skipping");
-        EntryAction::Skip(vec![])
+        EntryAction::Skip(known_hashes_acc)
     }
 
     // ── Enclosure mode ──────────────────────────────────────────────
