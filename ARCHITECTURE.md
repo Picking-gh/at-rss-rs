@@ -40,7 +40,7 @@ src/
 |--------|---------------|-----------|
 | `main.rs` | Spawn server + file watcher + task runner; run main `select!` loop; coordinate graceful shutdown | `Cli` |
 | `config.rs` | Load/parse/write YAML config; parse downloader URLs; normalize filter keywords | `Config`, `TaskConfig`, `ParsedTask`, `ParsedFilterConfig` |
-| `task.rs` | Owns task loop: per-interval `fetch_once` → `cleanup`; retries; reload cancels old tasks | `TaskRunner`, `RunningTask` |
+| `task.rs` | Serial task execution: per-interval fetch → cleanup with retries | `ScheduledTask` |
 | `feed.rs` | Fetch RSS/Atom; evaluate each entry (filter, enclosure, magnet, .torrent); download .torrent files | `FeedParser`, `EntryAction` |
 | `cache.rs` | Dedup: tracks GUID→info-hashes per feed; expires stale entries; rebuilds global hash set lazily | `Cache`, `FeedCache` |
 | `downloader.rs` | RPC clients for aria2c (JSON-RPC) and Transmission (session-id renewal, auth) | `DownloaderClient` |
@@ -54,46 +54,60 @@ src/
 
 ```
 CLI.parse() → load_config(YAML) → ParsedTask[]
+  ├── reqwest::Client (shared, bounded pool: 2 idle/host, 30s timeout)
   ├── Cache::new()  (~/.cache/at-rss-rs.cache, migrate old JSON if present)
   ├── Web server (axum, if --web-listen)
   │     └── API writes config file → file watcher → reload trigger
-  ├── TaskRunner::reload(tasks) → spawn per-task loops (staggered 3s)
+  ├── ScheduledTask[] (one per configured task, all due immediately)
   └── File watcher (notify, parent dir watch for atomic save)
 ```
 
-### Per-Task Loop (`task.rs`)
+### Main Loop (`main.rs`)
 
 ```
-interval.tick() ────────────────────────────────────────────────────────┐
-  │                                                                     │
-  ▼                                                                     │
-fetch_once(cache, ignore_processed=true on Nth tick)                    │
-  │                                                                     │
-  ├── Phase 1: snapshot cache (brief lock) → known_hashes + feed_cache  │
-  │                                                                     │
-  ├── Phase 2: for each feed_url:                                       │
-  │     │                                                               │
-  │     ├── FeedParser::fetch() ── HTTP GET, parse RSS/Atom             │
-  │     │                                                               │
-  │     ├── For each <entry>:                                           │
-  │     │     │                                                         │
-  │     │     ├── should_skip? (filter keywords, t2s, case-insensitive) │
-  │     │     ├── try_extract_trick? (regex on tag → magnet)            │
-  │     │     ├── try_extract_enclosure? (magnet / .torrent URL)        │
-  │     │     └── if .torrent: download_torrent() → hash               │
-  │     │                                                               │
-  │     ├── try_add(hashes) → aria2c/transmission RPC                  │
-  │     └── update in-memory known_hashes (feed B sees feed A's new)    │
-  │                                                                     │
-  ├── Phase 3: update cache (brief lock)                                │
-  │     remove_not_in(valid GUIDs) + set(new_items)                     │
-  │                                                                     │
-  └── Phase 4: cache.flush() (only if dirty, atomic write)              │
-  │                                                                     │
-  ▼                                                                     │
-cleanup() ── if auto_clean_up: purge completed torrents                │
-  │                                                                     │
-  └── loop ─────────────────────────────────────────────────────────────┘
+loop {
+    next_due = min(all task.next_run)
+    if next_due <= now:
+        for each due task (serial):
+            task.execute(cache, http_client)  ← one at a time
+            task.next_run = now + interval
+        continue
+    tokio::select!:
+        ctrl_c      → graceful shutdown
+        reload_rx   → reload config (tasks replaced, first_fetch=true)
+        sleep(dur)  → wake when next task is due
+}
+```
+
+Tasks are not spawned — they run serially in the main loop. Only one feed fetch
+or torrent download happens at a time. Reload and ctrl-c are only handled
+between task executions (not mid-fetch).
+
+### Per-Task Execution (`task.rs`)
+
+```
+ScheduledTask::execute(cache, http_client)
+  │
+  ├── do_fetch(ignore_processed = !first_fetch)
+  │     │
+  │     ├── Phase 1: snapshot known_hashes (brief lock)
+  │     │
+  │     ├── Phase 2: for each feed_url (serially):
+  │     │     ├── read processed items for THIS feed only (brief lock)
+  │     │     ├── FeedParser::fetch() ── HTTP GET, parse RSS/Atom
+  │     │     ├── For each <entry>:
+  │     │     │     ├── should_skip? (filter keywords, t2s)
+  │     │     │     ├── try_extract_trick? (regex on tag → magnet)
+  │     │     │     ├── try_extract_enclosure? (magnet / .torrent)
+  │     │     │     └── if .torrent: download_torrent() → hash
+  │     │     ├── try_add(hashes) → downloader RPC
+  │     │     ├── update in-memory known_hashes (feed B sees feed A's)
+  │     │     └── update cache for this feed (brief lock)
+  │     │
+  │     └── Phase 3: cache.flush() (only if dirty, atomic write)
+  │
+  ├── Retry up to 3 times on failure
+  └── cleanup() ── if auto_clean_up: purge completed torrents
 ```
 
 ### API Flow
@@ -110,7 +124,7 @@ HTTP Request
   └── / (SPA fallback) → serve_spa: file lookup → index.html fallback
 ```
 
-Reload after API writes is **not synchronous** — the file watcher (debounced 5s) detects the change and triggers `TaskRunner::reload()`.
+Reload after API writes is **not synchronous** — the file watcher (debounced 5s) detects the change and the main loop reloads tasks on the next iteration.
 
 ## Key Design Decisions
 
@@ -136,17 +150,23 @@ Why not JSON/SQLite?
 - **Atomic write**: write `.tmp` → rename (POSIX atomic)
 - **Migration path**: old JSON format auto-converts on first load
 
-### 4. Cache concurrency: Arc<Mutex<Cache>> with short lock holds
+### 4. Cache access: per-feed reads with short lock holds
 
-The cache is shared across all running tasks. Lock is held only for brief reads/writes:
+Cache reads happen per-feed (not bulk-cloned upfront) to minimise peak memory:
 
 ```
-snapshot known_hashes → release lock → fetch feeds (no lock) → acquire lock → write back
+for each feed:
+    lock → read processed items for this feed → unlock
+    fetch & process feed (no lock)
+    lock → write back → unlock
+lock → flush to disk → unlock
 ```
 
-This avoids holding a lock across network I/O (`.await`).
+This avoids holding a lock across network I/O and keeps only one feed's cache
+data in memory at a time.
 
-`Cell<bool>` for dirty flags: since `Cache` is always behind `Mutex`, `Cell` provides interior mutability for `&self` methods without adding a nested Mutex.
+`Cell<bool>` for dirty flags: since `Cache` is always behind `Mutex`, `Cell`
+provides interior mutability for `&self` methods without adding a nested Mutex.
 
 ### 5. Two-phase entry processing
 
@@ -157,16 +177,20 @@ Benefits:
 - Entries evaluated without holding lock or consuming connections
 - .torrent downloads happen after all evaluation, with in-cycle hash updates so feed B sees feed A's results
 
-### 6. Staggered task startup
+### 6. Serial task execution
+
+Tasks run one at a time in the main loop — no spawns, no JoinSet, no
+CancellationToken tree. A simple scheduler computes the next wake time and
+runs all due tasks in order:
 
 ```
-for (i, pt) in tasks.into_iter().enumerate() {
-    let delay = i as u64 * 3;  // 3s per index
-    spawn(run_task(pt, delay));
-}
+next_due = min(task.next_run for all tasks)
+if next_due <= now: execute due tasks serially
+else: sleep until next_due or reload/ctrl_c
 ```
 
-Prevents all tasks from hitting the network simultaneously on reload. First task fires immediately, Nth task after `(N-1)*3` seconds.
+This eliminates concurrent connection pool contention and keeps resource usage
+predictable. All tasks share a single `reqwest::Client`.
 
 ### 7. Credential masking in API
 
@@ -176,20 +200,15 @@ Downloader credentials (tokens, passwords) are replaced with `"******"` in API r
 
 Filter keywords are pre-split, lowered, and t2s-converted once during `load_config()`. The `all_keywords_match()` hot path does zero allocation — pure string `contains()` on pre-split `&[String]`.
 
-### 9. Graceful shutdown with cancellation tokens
+### 9. Graceful shutdown
 
-```
-main CancellationToken
-  ├── child token → per-task loop (select! cancel/interval)
-  ├── child token → file watcher (select! cancel/event)
-  └── web server (tokio::spawn, abort on shutdown)
-```
+Shutdown is handled in the main `tokio::select!` loop. Since tasks run serially,
+SIGINT is processed between executions.
 
-All tasks cooperate: check `cancel.cancelled()` in `select!`. Shutdown sequence:
-1. Cancel all tokens
-2. Join watcher
-3. `runner.shutdown()` — cancel + join all task handles
-4. Abort web server
+Shutdown sequence:
+1. Cancel file watcher token, join watcher handle
+2. Flush cache one last time
+3. Abort web server handle
 
 ### 10. Transmission session-id renewal
 
@@ -205,7 +224,8 @@ Transmission requires a session-id header. On 409 Conflict, the response contain
 | `feed-rs` | RSS/Atom parsing |
 | `serde_yaml` | YAML config |
 | `clap` | CLI argument parsing |
-| `notify` (macos_kqueue) | File system watcher (no heavy inotify dep on Linux builds) |
+| `notify` | File system watcher for config hot-reload |
+| `mimalloc` | Global allocator (prevents RSS growth on musl by returning freed memory to OS) |
 | `anyhow` | Ergonomic error handling for binary |
 | `sha1` + `hex` | Torrent info-hash computation |
 | `url` | URL parsing for magnet links |

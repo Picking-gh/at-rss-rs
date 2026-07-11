@@ -11,17 +11,19 @@ use std::{
     net::{SocketAddr, ToSocketAddrs},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
 use cache::Cache;
 use clap::Parser;
-use config::load_config;
 use notify::EventKind;
-use tokio::{signal, sync::Mutex, time};
+use tokio::{signal, sync::Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// RSS feed monitor that auto-pushes torrent/magnet links to downloaders.
 #[derive(Parser)]
@@ -63,10 +65,18 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Load initial config ─────────────────────────────────────────
     info!(path = %cli.config.display(), "loading config");
-    let tasks = load_config(&cli.config, cli.default_fetch_interval)?;
-    if tasks.is_empty() {
+    let parsed_tasks = config::load_config(&cli.config, cli.default_fetch_interval)?;
+    if parsed_tasks.is_empty() {
         warn!("no tasks configured");
     }
+
+    // ── Shared HTTP client (one connection pool for all feed/torrent fetching) ─
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .build()
+        .expect("reqwest Client");
 
     // ── Initialize cache ────────────────────────────────────────────
     let cache = Cache::new()?;
@@ -110,9 +120,11 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    // ── Start task runner ───────────────────────────────────────────
-    let mut runner = task::TaskRunner::new(cache);
-    runner.reload(tasks).await;
+    // ── Build initial task list (all tasks start immediately) ───────
+    let mut tasks: Vec<task::ScheduledTask> = parsed_tasks
+        .into_iter()
+        .map(task::ScheduledTask::from_parsed)
+        .collect();
 
     // ── File watcher ────────────────────────────────────────────────
     let watcher_cancel = CancellationToken::new();
@@ -123,32 +135,59 @@ async fn main() -> anyhow::Result<()> {
         watcher_cancel.clone(),
     ));
 
-    // ── Main loop: wait for reload signal or shutdown ───────────────
-    let shutdown = async {
-        loop {
-            tokio::select! {
-                _ = signal::ctrl_c() => {
-                    info!("shutting down...");
-                    break;
-                }
-                _ = reload_rx.changed() => {
-                    info!("config file changed, reloading...");
-                    match load_config(&cli.config, cli.default_fetch_interval) {
-                        Ok(tasks) => runner.reload(tasks).await,
-                        Err(e) => error!(%e, "failed to reload config – keeping old tasks"),
-                    }
+    // ── Main loop: serial scheduler ─────────────────────────────────
+    loop {
+        let now = Instant::now();
+        let next_due = tasks
+            .iter()
+            .map(|t| t.next_run)
+            .min()
+            .unwrap_or(now + Duration::from_secs(60));
+
+        if next_due <= now {
+            // Run all due tasks serially
+            for task in &mut tasks {
+                if task.next_run <= now {
+                    task.execute(&cache, &http_client).await;
+                    task.next_run = Instant::now() + Duration::from_secs(task.interval_secs);
                 }
             }
+            continue;
         }
-    };
 
-    shutdown.await;
+        let sleep_dur = next_due - now;
+        tokio::select! {
+            _ = signal::ctrl_c() => {
+                info!("shutting down...");
+                break;
+            }
+            _ = reload_rx.changed() => {
+                info!("config file changed, reloading...");
+                match config::load_config(&cli.config, cli.default_fetch_interval) {
+                    Ok(parsed) => {
+                        tasks = parsed
+                            .into_iter()
+                            .map(task::ScheduledTask::from_parsed)
+                            .collect();
+                        info!(count = tasks.len(), "tasks reloaded");
+                    }
+                    Err(e) => error!(%e, "failed to reload config – keeping old tasks"),
+                }
+            }
+            _ = tokio::time::sleep(sleep_dur) => {
+                // Timeout: loop will re-check task deadlines
+            }
+        }
+    }
 
     // ── Graceful shutdown ───────────────────────────────────────────
     watcher_cancel.cancel();
     let _ = watcher_handle.await;
 
-    runner.shutdown().await;
+    // Flush cache one last time before exit
+    if let Ok(mut c) = cache.try_lock() {
+        c.flush();
+    }
 
     if let Some(handle) = web_handle {
         handle.abort();
@@ -184,8 +223,6 @@ async fn watch_config_file(
         }
     };
 
-    // Watch the parent directory, not the file itself.
-    // This survives atomic save (write tmp + rename) which inotify-on-file misses.
     let watch_dir = path
         .parent()
         .map(|p| p.to_path_buf())
@@ -206,7 +243,7 @@ async fn watch_config_file(
             event = event_rx.recv() => {
                 match event {
                     Some(e) if is_config_change(&e, file_name.as_deref()) && debounce.is_none() => {
-                        let mut iv = time::interval(DEBOUNCE);
+                        let mut iv = tokio::time::interval(DEBOUNCE);
                         iv.tick().await;
                         debounce = Some(iv);
                     }
@@ -228,7 +265,6 @@ async fn watch_config_file(
     }
 }
 
-/// Check if a filesystem event targets our config file.
 fn is_config_change(event: &notify::Event, file_name: Option<&std::ffi::OsStr>) -> bool {
     let Some(name) = file_name else { return false };
     let relevant = matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_));
@@ -238,15 +274,11 @@ fn is_config_change(event: &notify::Event, file_name: Option<&std::ffi::OsStr>) 
     event.paths.iter().any(|p| p.file_name() == Some(name))
 }
 
-/// Resolve a listen address like `:8080` or `127.0.0.1:8080` to a `SocketAddr`.
-/// Handles the `:PORT` shorthand (binds all interfaces) without DNS lookup.
 fn resolve_listen_addr(addr: &str) -> anyhow::Result<SocketAddr> {
-    // `:PORT` shorthand — no hostname, no DNS needed
     if let Some(port_str) = addr.strip_prefix(':') {
         let port: u16 = port_str.parse().context("invalid port in listen address")?;
         return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
     }
-    // Otherwise use standard resolution (handles `ip:port`, `host:port`)
     addr.to_socket_addrs()
         .context("failed to resolve listen address")?
         .next()

@@ -2,7 +2,8 @@
 
 A lightweight daemon that monitors RSS feeds and automatically sends torrent/magnet
 links to Aria2c or Transmission via JSON-RPC. Rust rewrite of the Go version —
-static binary, zero runtime dependencies, ~5 MB.
+static binary, zero runtime dependencies, ~5 MB. Uses mimalloc for predictable
+memory usage on musl targets.
 
 ## Features
 
@@ -11,6 +12,7 @@ static binary, zero runtime dependencies, ~5 MB.
 - Flexible keyword filtering: include/exclude with AND/OR logic
 - Magnet link extraction from any RSS tag via regex (trick mode)
 - Character-level traditional → simplified Chinese conversion for anime feeds
+- Serial task execution with shared HTTP connection pool for minimal resource usage
 - Persistent cache to avoid duplicate downloads
 - Automatic cleanup of completed/stopped downloads
 - Hot-reload: edit the YAML config, the daemon picks it up without restart
@@ -135,6 +137,14 @@ Processed feed items are tracked in `~/.cache/at-rss-rs.cache`. The Go version
 uses `~/.cache/at-rss.json` — the two are deliberately separate so both versions
 can run side-by-side during migration.
 
+## Memory usage
+
+The daemon uses a shared HTTP client with a bounded connection pool (2 idle
+connections per host, 30s idle timeout) and mimalloc as the global allocator to
+prevent RSS growth on musl targets. Tasks execute serially — at most one feed
+fetch or torrent download happens at a time. Memory footprint stabilizes after
+the initial cache warm-up.
+
 ## systemd
 
 ```ini
@@ -147,7 +157,7 @@ Type=simple
 ExecStart=/usr/local/bin/at-rss -c /etc/at-rss.conf --web-listen 127.0.0.1:8080
 Restart=always
 RestartSec=30
-MemoryMax=64M
+MemoryMax=32M
 
 [Install]
 WantedBy=multi-user.target
