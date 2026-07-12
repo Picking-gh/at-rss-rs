@@ -29,8 +29,3 @@ lto = true
 opt-level = "z"
 codegen-units = 1
 strip = true
-
-# ARM musl 静态链接 — 极致体积
-[profile.musl-release]
-inherits = "release"
-panic = "abort"

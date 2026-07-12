@@ -4,3 +4,4 @@
 # Installed skills (managed by npx skills CLI)
 .agents/skills/rust-*
 skills-lock.json
+.cargo/config.toml
