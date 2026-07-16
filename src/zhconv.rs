@@ -5,7 +5,7 @@
 
 use std::{collections::HashMap, sync::LazyLock};
 
-/// Sorted by traditional character for binary search.
+/// Sorted by traditional character. Auto-generated from OpenCC.
 const T2S_DATA: &[(char, char)] = include!("t2s_data.rs");
 
 static T2S_MAP: LazyLock<HashMap<char, char>> = LazyLock::new(|| {

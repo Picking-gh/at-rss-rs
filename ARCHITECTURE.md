@@ -31,7 +31,7 @@ src/
 ├── api.rs           # Axum HTTP server: REST API + SPA static files
 ├── bencode.rs       # Torrent bencode parser: info-hash extraction (zero-copy)
 ├── zhconv.rs        # Traditional → Simplified Chinese conversion (zero-dependency)
-└── t2s_data.rs      # Static character mapping table (~300 pairs)
+└── t2s_data.rs      # Static character mapping table (~3200 pairs, from OpenCC)
 ```
 
 ### Responsibilities
@@ -232,4 +232,4 @@ Transmission requires a session-id header. On 409 Conflict, the response contain
 | `regex` | Extracter pattern matching |
 | `tracing` + `tracing-subscriber` | Structured logging with env-filter |
 
-Notably absent: no `openssl` (rustls instead), no `serde_json` for cache (text format), no heavy NLP for Chinese conversion (static ~300-entry table, no dictionary crate).
+Notably absent: no `openssl` (rustls instead), no `serde_json` for cache (text format), no heavy NLP for Chinese conversion (static ~3200-entry table from OpenCC, no dictionary crate).
