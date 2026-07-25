@@ -220,12 +220,11 @@ Transmission requires a session-id header. On 409 Conflict, the response contain
 |-------|-----|
 | `tokio` | Async runtime, task spawning, channels, timers |
 | `axum` | HTTP framework (lightweight, tower-based) |
-| `reqwest` + `rustls-tls` | HTTP client (no OpenSSL dependency) |
+| `reqwest` + `rustls` (ring) | HTTP client (no OpenSSL dependency, ring crypto for pure-Rust builds) |
 | `feed-rs` | RSS/Atom parsing |
 | `serde_yaml` | YAML config |
 | `clap` | CLI argument parsing |
 | `notify` | File system watcher for config hot-reload |
-| `mimalloc` | Global allocator (prevents RSS growth on musl by returning freed memory to OS) |
 | `anyhow` | Ergonomic error handling for binary |
 | `sha1` + `hex` | Torrent info-hash computation |
 | `url` | URL parsing for magnet links |

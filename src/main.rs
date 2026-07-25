@@ -22,9 +22,6 @@ use tokio::{signal, sync::Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 /// RSS feed monitor that auto-pushes torrent/magnet links to downloaders.
 #[derive(Parser)]
 #[command(version)]
