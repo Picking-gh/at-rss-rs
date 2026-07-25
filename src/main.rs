@@ -68,6 +68,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── Shared HTTP client (one connection pool for all feed/torrent fetching) ─
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("rustls ring provider");
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(2)
