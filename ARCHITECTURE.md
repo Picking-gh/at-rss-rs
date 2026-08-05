@@ -4,12 +4,12 @@
 
 ## Overview
 
-at-rss is a Rust daemon that monitors RSS/Atom feeds for torrent/magnet links and automatically pushes them to downloaders (aria2c JSON-RPC or Transmission RPC). It provides a web UI/API for live config management and supports hot-reload via file watcher.
+at-rss is a Rust daemon that monitors RSS/Atom feeds for torrent/magnet links and automatically pushes them to downloaders (aria2c JSON-RPC, Transmission RPC, or qBittorrent Web API). It provides a web UI/API for live config management and supports hot-reload via file watcher.
 
 ```
 ┌─────────────────┐    ┌──────────┐    ┌──────────────┐
 │  RSS Feeds (N)  │───▶│  at-rss  │───▶│  Downloader   │
-│  (RSS/Atom)     │    │          │    │  aria2c / tr  │
+│  (RSS/Atom)     │    │          │    │ aria2c/tr/qbt │
 └─────────────────┘    └──────────┘    └──────────────┘
                              │
                         ┌────▼────┐
@@ -27,7 +27,7 @@ src/
 ├── task.rs          # Task lifecycle: reload, scheduling, fetch-then-push loop
 ├── feed.rs          # Feed fetching, entry evaluation, torrent download, filter logic
 ├── cache.rs         # Persistent dedup cache (text format, ~/.cache)
-├── downloader.rs    # Downloader RPC clients (aria2c + Transmission)
+├── downloader.rs    # Downloader RPC clients (aria2c + Transmission + qBittorrent)
 ├── api.rs           # Axum HTTP server: REST API + SPA static files
 ├── bencode.rs       # Torrent bencode parser: info-hash extraction (zero-copy)
 ├── zhconv.rs        # Traditional → Simplified Chinese conversion (zero-dependency)
@@ -43,7 +43,7 @@ src/
 | `task.rs` | Serial task execution: per-interval fetch → cleanup with retries | `ScheduledTask` |
 | `feed.rs` | Fetch RSS/Atom; evaluate each entry (filter, enclosure, magnet, .torrent); download .torrent files | `FeedParser`, `EntryAction` |
 | `cache.rs` | Dedup: tracks GUID→info-hashes per feed; expires stale entries; rebuilds global hash set lazily | `Cache`, `FeedCache` |
-| `downloader.rs` | RPC clients for aria2c (JSON-RPC) and Transmission (session-id renewal, auth) | `DownloaderClient` |
+| `downloader.rs` | RPC clients for aria2c (JSON-RPC), Transmission (session-id renewal, auth), and qBittorrent (cookie-based SID auth) | `DownloaderClient` |
 | `api.rs` | Axum router: CRUD tasks, SPA static file serving, Bearer-token auth middleware | `ApiState` |
 | `bencode.rs` | Extract SHA1 info-hash from bencoded .torrent files; operates on raw bytes (no alloc) | — |
 | `zhconv.rs` | `t2s()` and `normalize()` for Chinese text in filter keywords | — |
@@ -214,13 +214,17 @@ Shutdown sequence:
 
 Transmission requires a session-id header. On 409 Conflict, the response contains a new session-id. The client retries once (max 2 attempts, loop bounded) with the refreshed id.
 
+### 11. qBittorrent SID cookie authentication
+
+qBittorrent uses cookie-based session authentication: `POST /api/v2/auth/login` returns a `SID` cookie. The client caches this cookie and attaches it to subsequent requests. On 403 Forbidden (expired session or already-logged-in IP), the client clears the cached SID and re-authenticates. Cleanup identifies completed torrents by state suffix (`"UP"` or `"uploading"`) or `progress >= 1.0`.
+
 ## External Dependencies
 
 | Crate | Why |
 |-------|-----|
 | `tokio` | Async runtime, task spawning, channels, timers |
 | `axum` | HTTP framework (lightweight, tower-based) |
-| `reqwest` + `rustls` (ring) | HTTP client (no OpenSSL dependency, ring crypto for pure-Rust builds) |
+| `reqwest` + `rustls` (ring) | HTTP client: `json` + `form` features (no OpenSSL dependency, ring crypto for pure-Rust builds) |
 | `feed-rs` | RSS/Atom parsing |
 | `serde_yaml` | YAML config |
 | `clap` | CLI argument parsing |

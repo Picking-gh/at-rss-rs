@@ -1,13 +1,13 @@
-# at-rss — RSS Feed Monitor for Aria2c & Transmission
+# at-rss — RSS Feed Monitor for Aria2c, Transmission & qBittorrent
 
 A lightweight daemon that monitors RSS feeds and automatically sends torrent/magnet
-links to Aria2c or Transmission via JSON-RPC. Rust rewrite of the Go version —
-static binary, zero runtime dependencies, ~5 MB. Uses mimalloc for predictable
-memory usage on musl targets.
+links to Aria2c, Transmission, or qBittorrent via their RPC/API. Rust rewrite of
+the Go version — static binary, zero runtime dependencies, ~5 MB. Uses mimalloc
+for predictable memory usage on musl targets.
 
 ## Features
 
-- Aria2c and Transmission RPC with automatic session-id renewal
+- Aria2c, Transmission, and qBittorrent RPC/API support
 - Multiple downloaders per task with failover (tries in order)
 - Flexible keyword filtering: include/exclude with AND/OR logic
 - Magnet link extraction from any RSS tag via regex (trick mode)
@@ -52,6 +52,10 @@ my_anime:
     downloadDir: /data/downloads/anime   # optional, downloader default if omitted
   - type: transmission             # fallback
     host: "nas.local"
+  - type: qbittorrent              # another fallback
+    username: admin
+    password: adminadmin
+    autoCleanUp: true
 
   feeds:
   - "https://example.com/rss/1080p"
