@@ -31,7 +31,7 @@ struct Cli {
         short,
         long = "conf",
         visible_alias = "config",
-        default_value = "at-rss.conf"
+        default_value = "qat-rss.conf"
     )]
     config: PathBuf,
 
@@ -55,7 +55,7 @@ struct Cli {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "at_rss=info".into()))
+        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "qat_rss=info".into()))
         .init();
 
     let cli = Cli::parse();

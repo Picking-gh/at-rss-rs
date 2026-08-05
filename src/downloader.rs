@@ -186,7 +186,7 @@ async fn aria2c_call<T: serde::de::DeserializeOwned>(
 
     let req = Aria2Request {
         jsonrpc: "2.0",
-        id: "at-rss",
+        id: "qat-rss",
         method: method.into(),
         params: all_params,
     };

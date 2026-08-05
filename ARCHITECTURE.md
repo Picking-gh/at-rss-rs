@@ -1,14 +1,14 @@
-# at-rss Architecture
+# qat-rss Architecture
 
 > Written for human maintainers and AI agents. Explains module boundaries, data flow, and why decisions were made the way they were.
 
 ## Overview
 
-at-rss is a Rust daemon that monitors RSS/Atom feeds for torrent/magnet links and automatically pushes them to downloaders (aria2c JSON-RPC, Transmission RPC, or qBittorrent Web API). It provides a web UI/API for live config management and supports hot-reload via file watcher.
+qat-rss is a Rust daemon that monitors RSS/Atom feeds for torrent/magnet links and automatically pushes them to downloaders (aria2c JSON-RPC, Transmission RPC, or qBittorrent Web API). It provides a web UI/API for live config management and supports hot-reload via file watcher.
 
 ```
 ┌─────────────────┐    ┌──────────┐    ┌──────────────┐
-│  RSS Feeds (N)  │───▶│  at-rss  │───▶│  Downloader   │
+│  RSS Feeds (N)  │───▶│  qat-rss │───▶│  Downloader   │
 │  (RSS/Atom)     │    │          │    │ aria2c/tr/qbt │
 └─────────────────┘    └──────────┘    └──────────────┘
                              │
@@ -55,7 +55,7 @@ src/
 ```
 CLI.parse() → load_config(YAML) → ParsedTask[]
   ├── reqwest::Client (shared, bounded pool: 2 idle/host, 30s timeout)
-  ├── Cache::new()  (~/.cache/at-rss-rs.cache, migrate old JSON if present)
+  ├── Cache::new()  (~/.cache/qat-rss-rs.cache, migrate old JSON if present)
   ├── Web server (axum, if --web-listen)
   │     └── API writes config file → file watcher → reload trigger
   ├── ScheduledTask[] (one per configured task, all due immediately)
@@ -139,7 +139,7 @@ The watcher uses `notify` on the config file's **parent directory**, not the fil
 ### 3. Cache format: tab-separated text
 
 ```
-# at-rss cache v2
+# qat-rss cache v2
 # Format: feed_url\tguid\thash1,hash2,...\ttimestamp_unix
 https://...\tguid-abc\tabc123,def456\t1719234567
 ```

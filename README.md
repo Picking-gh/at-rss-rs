@@ -1,4 +1,4 @@
-# at-rss — RSS Feed Monitor for Aria2c, Transmission & qBittorrent
+# qat-rss — RSS Feed Monitor for Aria2c, Transmission & qBittorrent
 
 A lightweight daemon that monitors RSS feeds and automatically sends torrent/magnet
 links to Aria2c, Transmission, or qBittorrent via their RPC/API. Rust rewrite of
@@ -26,21 +26,21 @@ Requires Rust 1.80+.
 
 ```bash
 git clone https://github.com/picking-gh/at-rss.git
-cd at-rss-rs
+cd qat-rss-rs
 cargo build --release
-# Binary at target/release/at-rss
+# Binary at target/release/qat-rss
 ```
 
 The Web UI is a Svelte SPA shared with the Go project:
 
 ```bash
-cd ../at-rss/webui
+cd ../qat-rss/webui
 npm install && npm run build
 ```
 
 ## Configuration
 
-Same YAML format as the Go version. See `../at-rss/at-rss.conf.example` for a
+Same YAML format as the Go version. See `../qat-rss/qat-rss.conf.example` for a
 complete reference.
 
 ```yaml
@@ -97,21 +97,21 @@ using `pattern` (regex with one capture group), then constructs a
 
 ```bash
 # Basic usage
-./at-rss -c /path/to/at-rss.conf
+./qat-rss -c /path/to/qat-rss.conf
 
 # With Web UI
-./at-rss -c /path/to/at-rss.conf --web-listen :8080 --web-ui-dir webui/dist
+./qat-rss -c /path/to/qat-rss.conf --web-listen :8080 --web-ui-dir webui/dist
 
 # With API auth
-./at-rss -c /path/to/at-rss.conf --web-listen :8080 --token my-secret
+./qat-rss -c /path/to/qat-rss.conf --web-listen :8080 --token my-secret
 ```
 
 ## CLI
 
 ```
-Usage: at-rss [OPTIONS]
+Usage: qat-rss [OPTIONS]
 
-  -c, --conf <PATH>               Config file [default: at-rss.conf]
+  -c, --conf <PATH>               Config file [default: qat-rss.conf]
       --web-listen <ADDR>         Listen address (e.g. ':8080')
       --web-ui-dir <DIR>          Web UI static files [default: webui/dist]
       --token <TOKEN>             API auth token (empty = no auth)
@@ -137,7 +137,7 @@ Config changes take effect on the next polling cycle without restart.
 
 ## Cache
 
-Processed feed items are tracked in `~/.cache/at-rss-rs.cache`. The Go version
+Processed feed items are tracked in `~/.cache/qat-rss-rs.cache`. The Go version
 uses `~/.cache/at-rss.json` — the two are deliberately separate so both versions
 can run side-by-side during migration.
 
@@ -153,12 +153,12 @@ the initial cache warm-up.
 
 ```ini
 [Unit]
-Description=at-rss daemon
+Description=qat-rss daemon
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/at-rss -c /etc/at-rss.conf --web-listen 127.0.0.1:8080
+ExecStart=/usr/local/bin/qat-rss -c /etc/qat-rss.conf --web-listen 127.0.0.1:8080
 Restart=always
 RestartSec=30
 MemoryMax=32M

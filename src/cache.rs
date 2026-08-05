@@ -34,7 +34,7 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// Load or create the cache file at `~/.cache/at-rss-rs.cache`.
+    /// Load or create the cache file at `~/.cache/qat-rss-rs.cache`.
     /// Falls back to the old JSON format on first migration.
     pub fn new() -> anyhow::Result<Self> {
         let home = std::env::var("HOME")
@@ -43,8 +43,15 @@ impl Cache {
             .filter(|h| !h.is_empty())
             .ok_or_else(|| anyhow::anyhow!("HOME environment variable not set"))?;
         let cache_dir = Path::new(&home).join(".cache");
-        let file_path = cache_dir.join("at-rss-rs.cache");
+        let file_path = cache_dir.join("qat-rss-rs.cache");
+        let old_at_path = cache_dir.join("at-rss-rs.cache");
         let old_json_path = cache_dir.join("at-rss-rs.json");
+
+        // Migrate old cache file on first run
+        if !file_path.exists() && old_at_path.exists() {
+            info!("migrating cache from at-rss-rs to qat-rss-rs");
+            let _ = std::fs::rename(&old_at_path, &file_path);
+        }
 
         let data = if file_path.exists() {
             load_cache_file(&file_path)
@@ -270,7 +277,7 @@ fn save_cache_file(path: &Path, data: &HashMap<String, FeedCache>) -> anyhow::Re
     let tmp = path.with_extension("tmp");
     let mut file = std::fs::File::create(&tmp)?;
 
-    writeln!(file, "# at-rss cache v2")?;
+    writeln!(file, "# qat-rss cache v2")?;
     writeln!(
         file,
         "# Format: feed_url\\tguid\\thash1,hash2,...\\ttimestamp_unix"

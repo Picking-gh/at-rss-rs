@@ -49,7 +49,7 @@ pub fn build_router(state: ApiState, web_ui_dir: Option<PathBuf>) -> Router {
         Router::new()
             .route(
                 "/",
-                get(|| async { "at-rss API is running. No Web UI configured.\n" }),
+                get(|| async { "qat-rss API is running. No Web UI configured.\n" }),
             )
             .merge(api)
             .layer(axum::middleware::from_fn_with_state(

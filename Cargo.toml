@@ -1,5 +1,5 @@
 [package]
-name = "at-rss"
+name = "qat-rss"
 version = "0.1.0"
 edition = "2021"
 description = "RSS feed monitor that auto-pushes torrent/magnet links to downloaders (aria2c/Transmission)"
