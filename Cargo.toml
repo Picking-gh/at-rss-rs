@@ -2,7 +2,7 @@
 name = "qat-rss"
 version = "0.1.0"
 edition = "2021"
-description = "RSS feed monitor that auto-pushes torrent/magnet links to downloaders (aria2c/Transmission)"
+description = "RSS feed monitor that auto-pushes torrent/magnet links to downloaders (aria2c/Transmission/qBittorrent)"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs"] }
