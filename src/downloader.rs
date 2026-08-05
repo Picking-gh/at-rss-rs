@@ -609,11 +609,11 @@ async fn qbittorrent_cleanup(
         }
     };
 
-    // Completed states: states ending in "UP" or "uploading"
+    // Completed states: progress >= 1.0 or state ending in "UP"
     // See qBittorrent docs: uploading, pausedUP, queuedUP, stalledUP, checkingUP, forcedUP
     let completed: Vec<&str> = list
         .iter()
-        .filter(|t| t.progress >= 1.0 || t.state.ends_with("UP") || t.state == "uploading")
+        .filter(|t| t.progress >= 1.0 || t.state.ends_with("UP"))
         .map(|t| t.hash.as_str())
         .collect();
 

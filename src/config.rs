@@ -265,7 +265,7 @@ fn parse_downloader(dl: &DownloaderConfig) -> anyhow::Result<ParsedDownloader> {
             _ => "",
         });
 
-    let rpc_path = if rpc_path.starts_with('/') {
+    let rpc_path = if rpc_path.is_empty() || rpc_path.starts_with('/') {
         rpc_path.to_owned()
     } else {
         format!("/{rpc_path}")
