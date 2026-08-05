@@ -26,6 +26,14 @@ pub enum DownloaderClient {
         client: reqwest::Client,
         download_dir: Option<String>,
     },
+    Qbittorrent {
+        rpc_url: String,
+        username: Option<String>,
+        password: Option<String>,
+        sid: Mutex<Option<String>>,
+        client: reqwest::Client,
+        download_dir: Option<String>,
+    },
 }
 
 impl DownloaderClient {
@@ -64,6 +72,14 @@ impl DownloaderClient {
                     download_dir: dl.download_dir.clone(),
                 }
             }
+            "qbittorrent" => Self::Qbittorrent {
+                rpc_url: dl.rpc_url.clone(),
+                username: dl.username.clone().filter(|s| !s.is_empty()),
+                password: dl.password.clone().filter(|s| !s.is_empty()),
+                sid: Mutex::new(None),
+                client,
+                download_dir: dl.download_dir.clone(),
+            },
             _ => panic!("unknown downloader type: {}", dl.rpc_type),
         }
     }
@@ -83,6 +99,14 @@ impl DownloaderClient {
                 client,
                 download_dir,
             } => add_transmission(client, rpc_url, session_id, auth, download_dir, uri).await,
+            Self::Qbittorrent {
+                rpc_url,
+                username,
+                password,
+                sid,
+                client,
+                download_dir,
+            } => add_qbittorrent(client, rpc_url, username, password, sid, download_dir, uri).await,
         }
     }
 
@@ -111,6 +135,16 @@ impl DownloaderClient {
                 ..
             } => {
                 transmission_cleanup(client, rpc_url, session_id, auth).await;
+            }
+            Self::Qbittorrent {
+                rpc_url,
+                username,
+                password,
+                sid,
+                client,
+                ..
+            } => {
+                qbittorrent_cleanup(client, rpc_url, username, password, sid).await;
             }
         }
     }
@@ -400,5 +434,212 @@ async fn transmission_cleanup(
     {
         Ok(_) => debug!(count = to_remove.len(), "transmission cleanup done"),
         Err(e) => warn!("transmission cleanup remove failed: {e}"),
+    }
+}
+
+// ── qBittorrent Web API ────────────────────────────────────────────
+
+/// Login to qBittorrent and store the SID cookie.
+/// If login fails due to 403 (already logged in), we proceed anyway.
+async fn qbittorrent_ensure_login(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    username: &Option<String>,
+    password: &Option<String>,
+    sid: &Mutex<Option<String>>,
+) -> anyhow::Result<()> {
+    // If we already have a cached SID, assume it's valid
+    if sid.lock().unwrap().is_some() {
+        return Ok(());
+    }
+
+    let (user, pass) = match (username.as_deref(), password.as_deref()) {
+        (Some(u), Some(p)) => (u, p),
+        _ => {
+            // No credentials: qBittorrent may allow unauthenticated access on localhost.
+            // We still try to proceed without a SID.
+            return Ok(());
+        }
+    };
+
+    let login_url = format!("{rpc_url}/api/v2/auth/login");
+    let resp = client
+        .post(&login_url)
+        .form(&[("username", user), ("password", pass)])
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("qbittorrent login request: {e}"))?;
+
+    if resp.status() == reqwest::StatusCode::FORBIDDEN {
+        // User may already be logged in (IP ban or session limit).
+        // We'll try requests without a SID and hope 403 means "already OK".
+        warn!("qbittorrent login returned 403 (IP/subnet banned or already logged in), proceeding without SID");
+        return Ok(());
+    }
+
+    if !resp.status().is_success() {
+        return Err(anyhow::anyhow!(
+            "qbittorrent login failed with status {}",
+            resp.status()
+        ));
+    }
+
+    // Extract SID cookie from Set-Cookie header
+    if let Some(cookie) = resp.headers().get("set-cookie") {
+        let cookie_str = cookie
+            .to_str()
+            .unwrap_or("");
+        if let Some(sid_val) = cookie_str
+            .split(';')
+            .find(|s| s.trim_start().starts_with("SID="))
+            .and_then(|s| s.trim_start().strip_prefix("SID="))
+        {
+            if !sid_val.is_empty() {
+                *sid.lock().unwrap() = Some(sid_val.to_owned());
+                debug!("qbittorrent login successful");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn add_qbittorrent(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    username: &Option<String>,
+    password: &Option<String>,
+    sid: &Mutex<Option<String>>,
+    download_dir: &Option<String>,
+    uri: &str,
+) -> anyhow::Result<()> {
+    qbittorrent_ensure_login(client, rpc_url, username, password, sid).await?;
+
+    let add_url = format!("{rpc_url}/api/v2/torrents/add");
+    let mut form: Vec<(&str, &str)> = vec![("urls", uri)];
+    let dl_dir_str;
+    if let Some(ref dir) = download_dir {
+        dl_dir_str = dir.clone();
+        form.push(("savepath", &dl_dir_str));
+    }
+
+    let mut req = client.post(&add_url).form(&form);
+    if let Some(ref s) = *sid.lock().unwrap() {
+        req = req.header("Cookie", format!("SID={s}"));
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("qbittorrent add torrent request: {e}"))?;
+
+    if resp.status() == reqwest::StatusCode::FORBIDDEN {
+        // Session may have expired, clear SID and retry once
+        *sid.lock().unwrap() = None;
+        qbittorrent_ensure_login(client, rpc_url, username, password, sid).await?;
+
+        let mut req = client.post(&add_url).form(&form);
+        if let Some(ref s) = *sid.lock().unwrap() {
+            req = req.header("Cookie", format!("SID={s}"));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("qbittorrent add torrent retry: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(anyhow::anyhow!(
+                "qbittorrent add torrent failed with status {}",
+                resp.status()
+            ));
+        }
+    } else if !resp.status().is_success() {
+        return Err(anyhow::anyhow!(
+            "qbittorrent add torrent failed with status {}",
+            resp.status()
+        ));
+    }
+
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct QbtTorrentInfo {
+    hash: String,
+    state: String,
+    progress: f64,
+}
+
+async fn qbittorrent_cleanup(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    username: &Option<String>,
+    password: &Option<String>,
+    sid: &Mutex<Option<String>>,
+) {
+    if let Err(e) = qbittorrent_ensure_login(client, rpc_url, username, password, sid).await {
+        warn!("qbittorrent cleanup login failed: {e}");
+        return;
+    }
+
+    let info_url = format!("{rpc_url}/api/v2/torrents/info");
+    let mut req = client.get(&info_url);
+    if let Some(ref s) = *sid.lock().unwrap() {
+        req = req.header("Cookie", format!("SID={s}"));
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("qbittorrent cleanup info request: {e}");
+            return;
+        }
+    };
+
+    if !resp.status().is_success() {
+        warn!(status = %resp.status(), "qbittorrent cleanup info failed");
+        return;
+    }
+
+    let list: Vec<QbtTorrentInfo> = match resp.json().await {
+        Ok(l) => l,
+        Err(e) => {
+            warn!("qbittorrent cleanup parse failed: {e}");
+            return;
+        }
+    };
+
+    // Completed states: states ending in "UP" or "uploading"
+    // See qBittorrent docs: uploading, pausedUP, queuedUP, stalledUP, checkingUP, forcedUP
+    let completed: Vec<&str> = list
+        .iter()
+        .filter(|t| t.progress >= 1.0 || t.state.ends_with("UP") || t.state == "uploading")
+        .map(|t| t.hash.as_str())
+        .collect();
+
+    if completed.is_empty() {
+        debug!("qbittorrent cleanup: nothing to remove");
+        return;
+    }
+
+    let delete_url = format!("{rpc_url}/api/v2/torrents/delete");
+    let hashes_str = completed.join("|");
+    let mut req = client
+        .post(&delete_url)
+        .form(&[("hashes", hashes_str.as_str()), ("deleteFiles", "false")]);
+    if let Some(ref s) = *sid.lock().unwrap() {
+        req = req.header("Cookie", format!("SID={s}"));
+    }
+
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            debug!(count = completed.len(), "qbittorrent cleanup done");
+        }
+        Ok(resp) => {
+            warn!(status = %resp.status(), "qbittorrent cleanup delete failed");
+        }
+        Err(e) => {
+            warn!("qbittorrent cleanup delete request: {e}");
+        }
     }
 }

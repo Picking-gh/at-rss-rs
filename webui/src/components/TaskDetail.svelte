@@ -91,7 +91,7 @@
     if (dl.type === "aria2c") {
       delete cleaned.username;
       delete cleaned.password;
-    } else if (dl.type === "transmission") {
+    } else if (dl.type === "transmission" || dl.type === "qbittorrent") {
       delete cleaned.token;
     }
     return cleaned;

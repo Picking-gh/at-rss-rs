@@ -260,7 +260,7 @@ async fn update_task(
             if is_preserve(dl.token.as_deref()) {
                 dl.token = existing_dl.token.clone();
             }
-            if dl.downloader_type == "transmission" {
+            if dl.downloader_type == "transmission" || dl.downloader_type == "qbittorrent" {
                 if is_preserve(dl.username.as_deref()) {
                     dl.username = existing_dl.username.clone();
                 }

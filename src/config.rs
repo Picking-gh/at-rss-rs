@@ -133,7 +133,7 @@ pub struct ExtracterConfig {
 /// Full downloader configuration after parsing defaults and building the RPC URL.
 #[derive(Debug, Clone)]
 pub struct ParsedDownloader {
-    pub rpc_type: String, // "aria2c" or "transmission"
+    pub rpc_type: String, // "aria2c", "transmission", or "qbittorrent"
     pub rpc_url: String,
     pub token: Option<String>,
     pub username: Option<String>,
@@ -168,6 +168,8 @@ const DEFAULT_ARIA2C_RPC_PATH: &str = "/jsonrpc";
 const DEFAULT_TRANSMISSION_HOST: &str = "localhost";
 const DEFAULT_TRANSMISSION_PORT: u16 = 9091;
 const DEFAULT_TRANSMISSION_RPC_PATH: &str = "/transmission/rpc";
+const DEFAULT_QBITTORRENT_HOST: &str = "localhost";
+const DEFAULT_QBITTORRENT_PORT: u16 = 8080;
 const DEFAULT_FETCH_INTERVAL_MIN: u64 = 10;
 
 // ── Loading & parsing ───────────────────────────────────────────────
@@ -233,7 +235,7 @@ fn parse_task(name: String, tc: TaskConfig, cli_interval_min: u64) -> anyhow::Re
 
 fn parse_downloader(dl: &DownloaderConfig) -> anyhow::Result<ParsedDownloader> {
     let rpc_type = dl.downloader_type.to_lowercase();
-    if rpc_type != "aria2c" && rpc_type != "transmission" {
+    if rpc_type != "aria2c" && rpc_type != "transmission" && rpc_type != "qbittorrent" {
         anyhow::bail!("unknown downloader type: {}", dl.downloader_type);
     }
 
@@ -241,32 +243,26 @@ fn parse_downloader(dl: &DownloaderConfig) -> anyhow::Result<ParsedDownloader> {
         .host
         .as_deref()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if rpc_type == "aria2c" {
-                DEFAULT_ARIA2C_HOST
-            } else {
-                DEFAULT_TRANSMISSION_HOST
-            }
+        .unwrap_or(match rpc_type.as_str() {
+            "qbittorrent" => DEFAULT_QBITTORRENT_HOST,
+            "transmission" => DEFAULT_TRANSMISSION_HOST,
+            _ => DEFAULT_ARIA2C_HOST,
         });
 
-    let port = dl.port.unwrap_or_else(|| {
-        if rpc_type == "aria2c" {
-            DEFAULT_ARIA2C_PORT
-        } else {
-            DEFAULT_TRANSMISSION_PORT
-        }
+    let port = dl.port.unwrap_or(match rpc_type.as_str() {
+        "qbittorrent" => DEFAULT_QBITTORRENT_PORT,
+        "transmission" => DEFAULT_TRANSMISSION_PORT,
+        _ => DEFAULT_ARIA2C_PORT,
     });
 
     let rpc_path = dl
         .rpc_path
         .as_deref()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if rpc_type == "aria2c" {
-                DEFAULT_ARIA2C_RPC_PATH
-            } else {
-                DEFAULT_TRANSMISSION_RPC_PATH
-            }
+        .unwrap_or(match rpc_type.as_str() {
+            "transmission" => DEFAULT_TRANSMISSION_RPC_PATH,
+            "aria2c" => DEFAULT_ARIA2C_RPC_PATH,
+            _ => "",
         });
 
     let rpc_path = if rpc_path.starts_with('/') {

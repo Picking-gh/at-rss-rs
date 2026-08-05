@@ -1,5 +1,5 @@
 export interface DownloaderConfig {
-  type: "aria2c" | "transmission";
+  type: "aria2c" | "transmission" | "qbittorrent";
   host?: string;
   port?: number | null;
   rpcPath?: string;

@@ -38,10 +38,12 @@
     const defaultPorts: { [key: string]: number } = {
       aria2c: 6800,
       transmission: 9091,
+      qbittorrent: 8080,
     };
     const defaultRpcPaths: { [key: string]: string } = {
       aria2c: "/jsonrpc",
       transmission: "/transmission/rpc",
+      qbittorrent: "",
     };
 
     const protocol = downloader.useHttps ? "https://" : "http://";
@@ -106,7 +108,7 @@
     if (dataToSave.type === "aria2c") {
       delete dataToSave.username;
       delete dataToSave.password;
-    } else if (dataToSave.type === "transmission") {
+    } else if (dataToSave.type === "transmission" || dataToSave.type === "qbittorrent") {
       delete dataToSave.token;
     }
     dataToSave.rpcPath = dataToSave.rpcPath?.trim() || undefined;
@@ -188,6 +190,7 @@
         <select id="downloader-type" bind:value={currentDownloaderData.type} required>
           <option value="aria2c">Aria2c</option>
           <option value="transmission">Transmission</option>
+          <option value="qbittorrent">qBittorrent</option>
         </select>
       </div>
       <div class="form-group">
@@ -200,7 +203,7 @@
           type="number"
           id="downloader-port"
           bind:value={currentDownloaderData.port}
-          placeholder={currentDownloaderData.type === "aria2c" ? "e.g., 6800" : "e.g., 9091"}
+          placeholder={currentDownloaderData.type === "aria2c" ? "e.g., 6800" : currentDownloaderData.type === "transmission" ? "e.g., 9091" : "e.g., 8080"}
           min="1"
           max="65535"
         />
@@ -211,7 +214,7 @@
           type="text"
           id="downloader-rpcPath"
           bind:value={currentDownloaderData.rpcPath}
-          placeholder={currentDownloaderData.type === "aria2c" ? "e.g., /jsonrpc" : "e.g., /transmission/rpc"}
+          placeholder={currentDownloaderData.type === "aria2c" ? "e.g., /jsonrpc" : currentDownloaderData.type === "transmission" ? "e.g., /transmission/rpc" : "e.g., / (leave empty)"}
         />
       </div>
       {#if currentDownloaderData.type === "aria2c"}
