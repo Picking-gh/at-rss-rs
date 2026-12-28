@@ -430,6 +430,17 @@ mod tests {
     }
 
     #[test]
+    fn example_config_is_valid() {
+        let text = include_str!("../qat-rss.conf.example");
+        let cfg: Config = serde_yaml::from_str(text).expect("example YAML should parse");
+        assert!(!cfg.is_empty());
+        for (name, tc) in &cfg {
+            validate_task_config(name, tc)
+                .unwrap_or_else(|e| panic!("example task {name:?} is invalid: {e:#}"));
+        }
+    }
+
+    #[test]
     fn validates_good_task() {
         let tc = base_task();
         assert!(validate_task_config("ok", &tc).is_ok());

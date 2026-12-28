@@ -1,0 +1,75 @@
+# qat-rss example configuration
+#
+# Top-level keys are task names.
+# Each task needs at least one downloader and at least one feed.
+# Feed and torrent URLs must be public http(s) URLs by default; pass
+# --allow-private-network if you intentionally use local/LAN RSS sources.
+
+my_anime:
+  downloaders:
+  # Primary downloader: aria2c JSON-RPC
+  - type: aria2c
+    host: localhost
+    port: 6800
+    rpcPath: /jsonrpc
+    token: "my-secret-token"
+    autoCleanUp: true
+    downloadDir: /data/downloads/anime
+
+  # Optional fallback downloaders are tried in order
+  - type: transmission
+    host: "nas.local"
+    port: 9091
+    rpcPath: /transmission/rpc
+    useHttps: false
+    username: admin
+    password: adminadmin
+    autoCleanUp: true
+    downloadDir: /data/downloads/anime
+
+  - type: qbittorrent
+    host: "nas.local"
+    port: 8080
+    rpcPath: ""
+    useHttps: false
+    username: admin
+    password: adminadmin
+    autoCleanUp: true
+    downloadDir: /data/downloads/anime
+
+  feeds:
+  - "https://example.com/rss/1080p"
+  - "https://example.com/rss/720p"
+
+  filter:
+    include:
+    - "1080p, hevc"                # AND within a line
+    - "720p, x264"                 # OR between lines
+    exclude:
+    - "batch"
+
+  extracter:
+    tag: link
+    pattern: "[0-9a-f]{40}"
+
+  interval: 30                     # minutes (default: 10)
+
+# Task with no filter section downloads everything.
+all_releases:
+  downloaders:
+  - type: aria2c
+    autoCleanUp: true
+  feeds:
+  - "https://example.com/rss/all"
+  interval: 60
+
+# To pause all downloads for a task, use the single empty include placeholder:
+paused_task:
+  downloaders:
+  - type: aria2c
+  feeds:
+  - "https://example.com/rss/paused"
+  filter:
+    include:
+    - ""
+  interval: 30

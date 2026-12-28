@@ -25,8 +25,8 @@ the Go version — static binary, zero runtime dependencies, ~5 MB.
 Requires Rust 1.80+.
 
 ```bash
-git clone https://github.com/picking-gh/at-rss.git
-cd qat-rss-rs
+git clone https://github.com/Picking-gh/at-rss-rs.git
+cd at-rss-rs
 cargo build --release
 # Binary at target/release/qat-rss
 ```
@@ -40,9 +40,10 @@ npm install && npm run build
 
 ## Configuration
 
-Same YAML format as the Go version. See `../qat-rss/qat-rss.conf.example` for a
-complete reference. Invalid tasks are logged and skipped at startup/reload, while
-API writes reject invalid task configs with HTTP 400.
+Same YAML format as the Go version. See
+[`qat-rss.conf.example`](./qat-rss.conf.example) for a complete reference.
+Invalid tasks are logged and skipped at startup/reload, while API writes reject
+invalid task configs with HTTP 400.
 
 ```yaml
 my_anime:
