@@ -27,6 +27,7 @@ src/
 ├── task.rs          # Task lifecycle: reload, scheduling, fetch-then-push loop
 ├── feed.rs          # Feed fetching, entry evaluation, torrent download, filter logic
 ├── cache.rs         # Persistent dedup cache (text format, ~/.cache)
+├── ssrf.rs          # SSRF protection: public-only DNS resolution and redirect checks
 ├── downloader.rs    # Downloader RPC clients (aria2c + Transmission + qBittorrent)
 ├── api.rs           # Axum HTTP server: REST API + SPA static files
 ├── bencode.rs       # Torrent bencode parser: info-hash extraction (zero-copy)
@@ -38,11 +39,12 @@ src/
 
 | Module | Responsibility | Key types |
 |--------|---------------|-----------|
-| `main.rs` | Spawn server + file watcher + task runner; run main `select!` loop; coordinate graceful shutdown | `Cli` |
-| `config.rs` | Load/parse/write YAML config; parse downloader URLs; normalize filter keywords | `Config`, `TaskConfig`, `ParsedTask`, `ParsedFilterConfig` |
+| `main.rs` | Spawn server + file watcher + task runner; run main `select!` loop; coordinate graceful shutdown on Ctrl+C/SIGTERM | `Cli` |
+| `config.rs` | Load/parse/write YAML config; validate feed URLs, extracter regex and filter groups; parse downloader URLs; normalize filter keywords | `Config`, `TaskConfig`, `ParsedTask`, `ParsedFilterConfig`, `IncludeFilter` |
 | `task.rs` | Serial task execution: per-interval fetch → cleanup with retries | `ScheduledTask` |
-| `feed.rs` | Fetch RSS/Atom; evaluate each entry (filter, enclosure, magnet, .torrent); download .torrent files | `FeedParser`, `EntryAction` |
-| `cache.rs` | Dedup: tracks GUID→info-hashes per feed; expires stale entries; rebuilds global hash set lazily | `Cache`, `FeedCache` |
+| `feed.rs` | Fetch RSS/Atom with bounded response size; evaluate each entry (filter, enclosure, magnet, .torrent); download .torrent files | `FeedParser`, `EntryAction` |
+| `cache.rs` | Dedup: tracks GUID→info-hashes per feed; persists escaped text fields; expires stale entries; rebuilds global hash set lazily | `Cache`, `FeedCache` |
+| `ssrf.rs` | Protect untrusted feed/torrent downloads: public-only DNS resolver, URL pre-check, redirect target validation | `PublicOnlyResolver` |
 | `downloader.rs` | RPC clients for aria2c (JSON-RPC), Transmission (session-id renewal, auth), and qBittorrent (cookie-based SID auth) | `DownloaderClient` |
 | `api.rs` | Axum router: CRUD tasks, SPA static file serving, Bearer-token auth middleware | `ApiState` |
 | `bencode.rs` | Extract SHA1 info-hash from bencoded .torrent files; operates on raw bytes (no alloc) | — |
@@ -54,10 +56,10 @@ src/
 
 ```
 CLI.parse() → load_config(YAML) → ParsedTask[]
-  ├── reqwest::Client (shared, bounded pool: 2 idle/host, 30s timeout)
-  ├── Cache::new()  (~/.cache/qat-rss-rs.cache, migrate old JSON if present)
+  ├── reqwest::Client (shared, bounded pool: 2 idle/host, 30s timeout, public-only DNS + redirect policy)
+  ├── Cache::new()  (~/.cache/qat-rss-rs.cache, migrate old text/JSON if present)
   ├── Web server (axum, if --web-listen)
-  │     └── API writes config file → file watcher → reload trigger
+  │     └── API validates config → writes config file → file watcher → reload trigger
   ├── ScheduledTask[] (one per configured task, all due immediately)
   └── File watcher (notify, parent dir watch for atomic save)
 ```
@@ -73,14 +75,14 @@ loop {
             task.next_run = now + interval
         continue
     tokio::select!:
-        ctrl_c      → graceful shutdown
+        shutdown    → graceful shutdown (Ctrl+C / SIGTERM)
         reload_rx   → reload config (tasks replaced, first_fetch=true)
         sleep(dur)  → wake when next task is due
 }
 ```
 
 Tasks are not spawned — they run serially in the main loop. Only one feed fetch
-or torrent download happens at a time. Reload and ctrl-c are only handled
+or torrent download happens at a time. Reload and shutdown signals are only handled
 between task executions (not mid-fetch).
 
 ### Per-Task Execution (`task.rs`)
@@ -117,8 +119,8 @@ HTTP Request
   │
   ├── /api/tasks → auth_middleware (Bearer token, only on /api/*)
   │     ├── GET    → config_lock → read YAML → mask credentials → JSON
-  │     ├── POST   → config_lock → validate → write YAML → file watcher → reload
-  │     ├── PUT    → config_lock → merge credentials → write YAML → reload
+  │     ├── POST   → validate task config → config_lock → write YAML → file watcher → reload
+  │     ├── PUT    → validate task config → config_lock → merge/normalize credentials → write YAML → reload
   │     └── DELETE → config_lock → remove task → write YAML → reload
   │
   └── / (SPA fallback) → serve_spa: file lookup → index.html fallback
@@ -134,7 +136,7 @@ The project is a binary, not a library crate. `anyhow` is the right choice per R
 
 ### 2. File watcher watches parent directory
 
-The watcher uses `notify` on the config file's **parent directory**, not the file itself. This survives atomic save (write `.tmp` → `rename`) which inotify-on-file would miss. Debounced 5 seconds with immediate first tick on change.
+The watcher uses `notify` on the config file's **parent directory**, not the file itself. This survives atomic save (write `.tmp` → `rename`) which inotify-on-file would miss. A relative config path with no directory component watches `.`. Debounced 5 seconds with immediate first tick on change.
 
 ### 3. Cache format: tab-separated text
 
@@ -148,7 +150,9 @@ Why not JSON/SQLite?
 - **Human-readable**: grep/awk friendly for debugging
 - **Line-based**: append-safe, trivial to parse
 - **Atomic write**: write `.tmp` → rename (POSIX atomic)
-- **Migration path**: old JSON format auto-converts on first load
+- **Migration path**: old text/JSON cache formats auto-convert on first load
+- **Escaped fields**: backslashes, tabs, newlines and carriage returns in feed URLs/GUIDs are escaped, so arbitrary feed data cannot corrupt the line format
+- **Dedup retention**: cache entries for feeds removed from config are retained so frontend/config edits do not cause duplicate downloads
 
 ### 4. Cache access: per-feed reads with short lock holds
 
@@ -171,11 +175,11 @@ provides interior mutability for `&self` methods without adding a nested Mutex.
 ### 5. Two-phase entry processing
 
 Step 1 (synchronous): evaluate entry → returns `EntryAction`.  
-Step 2 (async): for `FetchTorrent`, download .torrent file in parallel.
+Step 2 (async): for `FetchTorrent`, download the .torrent file. Downloads are processed serially per feed after entry evaluation.
 
 Benefits:
 - Entries evaluated without holding lock or consuming connections
-- .torrent downloads happen after all evaluation, with in-cycle hash updates so feed B sees feed A's results
+- In-cycle hash updates are applied after each successful add, so feed B sees feed A's results
 
 ### 6. Serial task execution
 
@@ -194,16 +198,24 @@ predictable. All tasks share a single `reqwest::Client`.
 
 ### 7. Credential masking in API
 
-Downloader credentials (tokens, passwords) are replaced with `"******"` in API responses. On update, if the incoming credential is `"******"` or missing, the existing value is preserved. Matched by `(type, host, port)` not array index.
+Non-empty downloader credentials (tokens, passwords) are replaced with `"******"` in API responses. On update, if the incoming credential is `"******"` or missing, the existing value is preserved; empty strings and leftover masks are normalized to `None` before writing. Matched by `(type, host, port)` not array index.
 
-### 8. Filter keyword normalization at parse time
+### 8. Filter keyword normalization and tri-state include
 
 Filter keywords are pre-split, lowered, and t2s-converted once during `load_config()`. The `all_keywords_match()` hot path does zero allocation — pure string `contains()` on pre-split `&[String]`.
+
+`include` is parsed into an explicit tri-state:
+
+- `IncludeFilter::All` — empty/omitted include → download everything not excluded
+- `IncludeFilter::None` — the single placeholder `include: [""]` → download nothing
+- `IncludeFilter::Groups` — normal include groups
+
+Empty/blank keyword groups in include or exclude are rejected during validation instead of having implicit behavior based on list length.
 
 ### 9. Graceful shutdown
 
 Shutdown is handled in the main `tokio::select!` loop. Since tasks run serially,
-SIGINT is processed between executions.
+Ctrl+C and (on Unix) SIGTERM are processed between executions.
 
 Shutdown sequence:
 1. Cancel file watcher token, join watcher handle
@@ -216,7 +228,17 @@ Transmission requires a session-id header. On 409 Conflict, the response contain
 
 ### 11. qBittorrent SID cookie authentication
 
-qBittorrent uses cookie-based session authentication: `POST /api/v2/auth/login` returns a `SID` cookie. The client caches this cookie and attaches it to subsequent requests. On 403 Forbidden (expired session or already-logged-in IP), the client clears the cached SID and re-authenticates. Cleanup identifies completed torrents by state suffix (`"UP"` or `"uploading"`) or `progress >= 1.0`.
+qBittorrent uses cookie-based session authentication: `POST /api/v2/auth/login` returns a `SID` cookie. The client caches this cookie and attaches it to subsequent requests. On 403 Forbidden (expired session or already-logged-in IP), the client clears the cached SID and re-authenticates. Login/add responses check qBittorrent's `"Fails."` body text in addition to HTTP status; cleanup retries once after re-authenticating on 403. Cleanup identifies completed torrents by state suffix (`"UP"` or `"uploading"`) or `progress >= 1.0`.
+
+### 12. SSRF protection for feed/torrent downloads
+
+The shared HTTP client used for feed and torrent fetching has:
+
+- a custom DNS resolver (`PublicOnlyResolver`) that filters out private, loopback, link-local, CGNAT, documentation/reserved, multicast and IPv6 ULA addresses;
+- a redirect policy that re-validates every redirect target and caps the chain;
+- pre-request URL validation rejecting non-http(s) schemes, localhost names and non-public IP literals.
+
+Downloader RPC clients are separate and may still connect to localhost/LAN downloaders. Feed and torrent URLs must resolve to public addresses by default.
 
 ## External Dependencies
 
@@ -227,6 +249,7 @@ qBittorrent uses cookie-based session authentication: `POST /api/v2/auth/login` 
 | `reqwest` + `rustls` (ring) | HTTP client: `json` + `form` features (no OpenSSL dependency, ring crypto for pure-Rust builds) |
 | `feed-rs` | RSS/Atom parsing |
 | `serde_yaml` | YAML config |
+| `indexmap` | Preserve YAML task order across API writes |
 | `clap` | CLI argument parsing |
 | `notify` | File system watcher for config hot-reload |
 | `anyhow` | Ergonomic error handling for binary |

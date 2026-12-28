@@ -2,8 +2,7 @@
 
 A lightweight daemon that monitors RSS feeds and automatically sends torrent/magnet
 links to Aria2c, Transmission, or qBittorrent via their RPC/API. Rust rewrite of
-the Go version — static binary, zero runtime dependencies, ~5 MB. Uses mimalloc
-for predictable memory usage on musl targets.
+the Go version — static binary, zero runtime dependencies, ~5 MB.
 
 ## Features
 
@@ -16,8 +15,9 @@ for predictable memory usage on musl targets.
 - Persistent cache to avoid duplicate downloads
 - Automatic cleanup of completed/stopped downloads
 - Hot-reload: edit the YAML config, the daemon picks it up without restart
-- Web UI with REST API for managing tasks
+- Web UI with REST API for managing tasks, including per-task undo of unsaved changes
 - Bearer-token authentication for API
+- SSRF protection: feed/torrent URLs must resolve to public addresses; private/loopback/link-local targets and redirects are blocked
 - Fully config-compatible with the Go version
 
 ## Installation
@@ -34,7 +34,7 @@ cargo build --release
 The Web UI is a Svelte SPA shared with the Go project:
 
 ```bash
-cd ../qat-rss/webui
+cd webui
 npm install && npm run build
 ```
 
@@ -85,6 +85,9 @@ my_anime:
 - An empty `include` list means download everything (explicit intent).
 - `include: [""]` (single empty string) means download nothing — used as a
   placeholder by the Web UI when downloads are paused.
+- Empty/malformed keyword groups (for example `exclude: [""]` or
+  `include: ["", "foo"]`) are rejected by config validation; use `exclude: []`
+  for no exclusions or `include: [""]` alone to pause all downloads.
 
 ### Extractor reference
 
@@ -132,22 +135,28 @@ All `/api/*` routes require `Authorization: Bearer <TOKEN>` if `--token` is set.
 | `PUT`    | `/api/tasks/{name}`  | Update a task  |
 | `DELETE` | `/api/tasks/{name}`  | Delete a task  |
 
-Credentials in downloader configs are masked (`******`) in API responses.
-Config changes take effect on the next polling cycle without restart.
+Credentials in downloader configs are masked (`******`) in API responses; empty
+credentials are normalized to absent and preserving masked credentials requires
+matching the existing `(type, host, port)` downloader. Task create/update payloads
+are validated (downloader types, feed URLs, extracter regex/tag, filter groups)
+and invalid tasks return HTTP 400. Config changes take effect on the next polling
+cycle without restart.
 
 ## Cache
 
-Processed feed items are tracked in `~/.cache/qat-rss-rs.cache`. The Go version
-uses `~/.cache/at-rss.json` — the two are deliberately separate so both versions
-can run side-by-side during migration.
+Processed feed items are tracked in `~/.cache/qat-rss-rs.cache`. Legacy text and
+JSON cache files from the `at-rss-rs` naming are migrated automatically when
+present.
 
 ## Memory usage
 
 The daemon uses a shared HTTP client with a bounded connection pool (2 idle
-connections per host, 30s idle timeout) and mimalloc as the global allocator to
-prevent RSS growth on musl targets. Tasks execute serially — at most one feed
-fetch or torrent download happens at a time. Memory footprint stabilizes after
-the initial cache warm-up.
+connections per host, 30s idle timeout), bounded feed/torrent response sizes
+(10 MiB) and serial task execution — at most one feed fetch or torrent download
+happens at a time. Memory footprint stabilizes after the initial cache warm-up.
+The shared feed/torrent client blocks private/loopback/link-local targets via
+SSRF protection; downloader RPC clients are separate and can still access LAN
+downloaders.
 
 ## systemd
 
