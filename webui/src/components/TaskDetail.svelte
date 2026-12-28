@@ -23,12 +23,13 @@
     isNew?: boolean; // Flag indicating if it's a new task form
     apiFetch: (url: string, options?: RequestInit) => Promise<any>;
     onTaskModified?: (modifiedTask: { taskName: string; taskConfig: TaskConfig; isModified: boolean }) => void;
-    onTaskSaved?: (taskName: string) => void;
+    onTaskSaved?: (taskName: string, savedConfig?: TaskConfig) => void;
     onTaskDeleted?: (taskName: string) => void;
+    onTaskUndo?: (taskName: string) => void;
     onNewTaskCanceled?: (taskName: string) => void;
   }
 
-  let { taskConfig, taskName, isNew = false, apiFetch, onTaskModified, onTaskSaved, onTaskDeleted, onNewTaskCanceled }: Props = $props();
+  let { taskConfig, taskName, isNew = false, apiFetch, onTaskModified, onTaskSaved, onTaskDeleted, onTaskUndo, onNewTaskCanceled }: Props = $props();
 
   let internalTaskConfig: TaskConfig = $state({
     interval: null,
@@ -101,26 +102,31 @@
     event.preventDefault();
     try {
       const method = isNew ? "POST" : "PUT";
-      const url = isNew ? "/api/tasks" : `/api/tasks/${taskName}`;
+      const url = isNew ? "/api/tasks" : `/api/tasks/${encodeURIComponent(taskName)}`;
       const configToSave = {
         ...internalTaskConfig,
         downloaders: (internalTaskConfig.downloaders || []).map(cleanDownloaderForSave),
       };
       const bodyPayload = isNew ? { config: configToSave, name: taskName } : configToSave;
       const body = JSON.stringify(bodyPayload);
-      await apiFetch(url, { method, headers: { "Content-Type": "application/json" }, body });
-      onTaskSaved?.(taskName);
+      const response = await apiFetch(url, { method, headers: { "Content-Type": "application/json" }, body });
+      const savedConfig = response && typeof response === "object" ? response : configToSave;
+      onTaskSaved?.(taskName, savedConfig);
     } catch (error: any) {
       alert(`Failed to save task: ${error.message}`);
       console.error("Save Task Error:", error);
     }
   }
 
+  function handleUndo() {
+    onTaskUndo?.(taskName);
+  }
+
   async function handleDelete(event: Event) {
     event.preventDefault();
     if (confirm(`Are you sure you want to delete task "${taskName}"?`)) {
       try {
-        await apiFetch(`/api/tasks/${taskName}`, { method: "DELETE" });
+        await apiFetch(`/api/tasks/${encodeURIComponent(taskName)}`, { method: "DELETE" });
         onTaskDeleted?.(taskName);
       } catch (error: any) {
         alert(`Failed to delete task: ${error.message}`);
@@ -203,6 +209,11 @@
         {#if taskConfig?.isModified || isNew}
           <button type="submit" class="button primary-button">
             {isNew ? "Create Task" : "Save Changes"}
+          </button>
+        {/if}
+        {#if !isNew && taskConfig?.isModified}
+          <button type="button" class="button secondary-button" onclick={handleUndo}>
+            Undo Changes
           </button>
         {/if}
         {#if !isNew}

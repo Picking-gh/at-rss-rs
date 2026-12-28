@@ -50,20 +50,24 @@ impl Cache {
         // Migrate old cache file on first run
         if !file_path.exists() && old_at_path.exists() {
             info!("migrating cache from at-rss-rs to qat-rss-rs");
-            let _ = std::fs::rename(&old_at_path, &file_path);
+            if let Err(e) = std::fs::rename(&old_at_path, &file_path) {
+                warn!(%e, "failed to rename old cache file, loading it in place");
+            }
         }
 
-        let data = if file_path.exists() {
-            load_cache_file(&file_path)
+        let (data, migrated) = if file_path.exists() {
+            (load_cache_file(&file_path), false)
+        } else if old_at_path.exists() {
+            (load_cache_file(&old_at_path), true)
         } else if old_json_path.exists() {
             // Migration: load old JSON format
             info!("migrating from JSON cache to text format");
             let data = load_json_cache(&old_json_path);
             // Don't delete the old JSON file — user may check it
-            data
+            (data, true)
         } else {
             debug!("no existing cache found, starting fresh");
-            HashMap::new()
+            (HashMap::new(), false)
         };
 
         let cache = Self {
@@ -71,7 +75,7 @@ impl Cache {
             file_path,
             info_hashes: Arc::new(HashSet::new()),
             dirty_hashes: Cell::new(true),
-            dirty_disk: Cell::new(false),
+            dirty_disk: Cell::new(migrated),
         };
         Ok(cache)
     }
@@ -104,7 +108,20 @@ impl Cache {
         for (guid, hashes) in items {
             let is_new = !entry.items.contains_key(guid);
             let existing = entry.items.entry(guid.clone()).or_default();
-            if (overwrite || existing.is_empty()) && (is_new || *existing != *hashes) {
+            if is_new {
+                // A brand-new GUID (even with an empty "skipped" marker) must
+                // mark the cache dirty so the marker is persisted.
+                *existing = hashes.clone();
+                changed = true;
+                continue;
+            }
+            let differs = *existing != *hashes;
+            // Always persist newly discovered non-empty hashes (including when a
+            // GUID's torrent changed). When the incoming value is empty (filtered
+            // or skipped), keep an existing non-empty hash on the first-fetch/
+            // re-evaluation pass so we don't lose global dedup information.
+            let should_update = differs && (!hashes.is_empty() || overwrite || existing.is_empty());
+            if should_update {
                 *existing = hashes.clone();
                 changed = true;
             }
@@ -192,6 +209,43 @@ impl Cache {
 
 // ── Text format I/O ─────────────────────────────────────────────────
 
+fn escape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 /// Line format: feed_url\tguid\thash1,hash2,...\ttimestamp_unix
 ///
 /// Lines starting with `#` are comments and ignored.
@@ -224,14 +278,14 @@ fn load_cache_file(path: &Path) -> HashMap<String, FeedCache> {
 
         let mut fields = line.splitn(4, '\t');
         let feed_url = match fields.next() {
-            Some(f) if !f.is_empty() => f,
+            Some(f) if !f.is_empty() => unescape_field(f),
             _ => {
                 errors += 1;
                 continue;
             }
         };
         let guid = match fields.next() {
-            Some(g) if !g.is_empty() => g,
+            Some(g) if !g.is_empty() => unescape_field(g),
             _ => {
                 errors += 1;
                 continue;
@@ -296,8 +350,8 @@ fn save_cache_file(path: &Path, data: &HashMap<String, FeedCache>) -> anyhow::Re
             writeln!(
                 file,
                 "{}\t{}\t{}\t{}",
-                feed_url,
-                guid,
+                escape_field(feed_url),
+                escape_field(guid),
                 hashes.join(","),
                 fc.timestamp,
             )?;
@@ -306,6 +360,12 @@ fn save_cache_file(path: &Path, data: &HashMap<String, FeedCache>) -> anyhow::Re
 
     file.flush()?;
     drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
 
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -334,4 +394,87 @@ fn now_secs() -> u64 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_escape_round_trip() {
+        let original = "https://example.com/rss?x=1\tfoo\nbar\r\\baz";
+        assert_eq!(unescape_field(&escape_field(original)), original);
+    }
+
+    #[test]
+    fn set_updates_changed_non_empty_hash_even_without_overwrite() {
+        let mut cache = Cache {
+            data: HashMap::new(),
+            file_path: PathBuf::from("/dev/null"),
+            info_hashes: Arc::new(HashSet::new()),
+            dirty_hashes: Cell::new(false),
+            dirty_disk: Cell::new(false),
+        };
+        let mut first = HashMap::new();
+        first.insert("g1".to_owned(), vec!["oldhash".to_owned()]);
+        cache.set("feed", &first, true);
+
+        let mut changed = HashMap::new();
+        changed.insert("g1".to_owned(), vec!["newhash".to_owned()]);
+        cache.set("feed", &changed, false);
+
+        assert_eq!(
+            cache
+                .get("feed")
+                .get("g1")
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some("newhash")
+        );
+    }
+
+    #[test]
+    fn set_preserves_non_empty_hash_when_incoming_empty_without_overwrite() {
+        let mut cache = Cache {
+            data: HashMap::new(),
+            file_path: PathBuf::from("/dev/null"),
+            info_hashes: Arc::new(HashSet::new()),
+            dirty_hashes: Cell::new(false),
+            dirty_disk: Cell::new(false),
+        };
+        let mut first = HashMap::new();
+        first.insert("g1".to_owned(), vec!["oldhash".to_owned()]);
+        cache.set("feed", &first, true);
+
+        let mut skipped = HashMap::new();
+        skipped.insert("g1".to_owned(), vec![]);
+        cache.set("feed", &skipped, false);
+
+        assert_eq!(
+            cache
+                .get("feed")
+                .get("g1")
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some("oldhash")
+        );
+    }
+
+    #[test]
+    fn set_new_empty_marker_marks_dirty() {
+        let mut cache = Cache {
+            data: HashMap::new(),
+            file_path: PathBuf::from("/dev/null"),
+            info_hashes: Arc::new(HashSet::new()),
+            dirty_hashes: Cell::new(false),
+            dirty_disk: Cell::new(false),
+        };
+        let mut skipped = HashMap::new();
+        skipped.insert("g1".to_owned(), vec![]);
+        cache.set("feed", &skipped, false);
+
+        assert!(cache.get("feed").contains_key("g1"));
+        assert!(cache.dirty_disk.get());
+        assert!(cache.dirty_hashes.get());
+    }
 }

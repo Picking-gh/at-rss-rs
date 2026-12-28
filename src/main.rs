@@ -4,6 +4,7 @@ mod cache;
 mod config;
 mod downloader;
 mod feed;
+mod ssrf;
 mod task;
 mod zhconv;
 
@@ -18,7 +19,7 @@ use anyhow::Context;
 use cache::Cache;
 use clap::Parser;
 use notify::EventKind;
-use tokio::{signal, sync::Mutex};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -75,6 +76,8 @@ async fn main() -> anyhow::Result<()> {
         .timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(2)
         .pool_idle_timeout(Duration::from_secs(30))
+        .dns_resolver(Arc::new(ssrf::PublicOnlyResolver))
+        .redirect(ssrf::redirect_policy())
         .build()
         .expect("reqwest Client");
 
@@ -149,7 +152,11 @@ async fn main() -> anyhow::Result<()> {
             for task in &mut tasks {
                 if task.next_run <= now {
                     task.execute(&cache, &http_client).await;
-                    task.next_run = Instant::now() + Duration::from_secs(task.interval_secs);
+                    task.next_run = Instant::now()
+                        .checked_add(Duration::from_secs(task.interval_secs))
+                        .unwrap_or_else(|| {
+                            Instant::now() + Duration::from_secs(365 * 24 * 60 * 60)
+                        });
                 }
             }
             continue;
@@ -157,7 +164,7 @@ async fn main() -> anyhow::Result<()> {
 
         let sleep_dur = next_due - now;
         tokio::select! {
-            _ = signal::ctrl_c() => {
+            _ = shutdown_signal() => {
                 info!("shutting down...");
                 break;
             }
@@ -198,6 +205,30 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Wait for Ctrl+C or (on Unix) SIGTERM.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal as unix_signal, SignalKind};
+        let mut terminate = match unix_signal(SignalKind::terminate()) {
+            Ok(sig) => sig,
+            Err(e) => {
+                warn!(%e, "failed to install SIGTERM handler, only handling Ctrl+C");
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 /// Watch the config file's parent directory, debounced by 5 seconds.
 /// Watches the directory (not the file) to survive atomic save (tmp + rename).
 async fn watch_config_file(
@@ -225,6 +256,7 @@ async fn watch_config_file(
 
     let watch_dir = path
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     if let Err(e) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {

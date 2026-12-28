@@ -48,11 +48,7 @@ impl ScheduledTask {
     /// Execute one fetch+cleanup cycle. Uses the shared HTTP client for
     /// feed and torrent downloads (each downloader has its own client
     /// for RPC calls).
-    pub async fn execute(
-        &mut self,
-        cache: &Arc<Mutex<Cache>>,
-        http_client: &reqwest::Client,
-    ) {
+    pub async fn execute(&mut self, cache: &Arc<Mutex<Cache>>, http_client: &reqwest::Client) {
         let ignore_processed = !self.first_fetch;
         info!(name = %self.name, ignore_processed, "task executing");
 
@@ -106,13 +102,8 @@ async fn do_fetch(
         // bulk-cloning the entire cache upfront.
         let processed = { cache.lock().await.get(feed_url) };
 
-        let parser = FeedParser::fetch(
-            feed_url,
-            http_client,
-            filter.clone(),
-            extracter.clone(),
-        )
-        .await;
+        let parser =
+            FeedParser::fetch(feed_url, http_client, filter.clone(), extracter.clone()).await;
 
         let parser = match parser {
             Ok(Some(p)) => p,
@@ -202,6 +193,16 @@ async fn do_fetch(
 
         // ── Phase 3: try adding torrents to downloaders ─────────────
         for (guid, torrent) in torrents_to_add {
+            // Another entry in this same batch may already have added all
+            // these hashes. Record it as processed without adding it twice.
+            if !torrent.info_hashes.is_empty()
+                && torrent.info_hashes.iter().all(|h| known_hashes.contains(h))
+            {
+                debug!(%guid, "torrent already added earlier in this batch, skipping");
+                new_items.insert(guid, torrent.info_hashes);
+                continue;
+            }
+
             let added = try_add(&task.downloaders, &torrent).await;
             if added {
                 added_count += 1;

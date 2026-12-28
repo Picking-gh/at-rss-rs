@@ -1,0 +1,197 @@
+//! Protection against SSRF when fetching URLs taken from untrusted feeds.
+//!
+//! The shared HTTP client used for feed and torrent downloads resolves DNS
+//! through [`PublicOnlyResolver`] and follows redirects only to public
+//! http/https targets. Downloader RPC clients are intentionally separate and
+//! may still talk to localhost/LAN addresses.
+
+use std::{
+    io::{Error as IoError, ErrorKind},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+};
+
+use reqwest::{
+    dns::{Addrs, Name, Resolve, Resolving},
+    redirect,
+};
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+pub struct PublicOnlyResolver;
+
+impl Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as BoxError)?;
+            let public: Vec<SocketAddr> = resolved.filter(|addr| is_public_ip(addr.ip())).collect();
+            if public.is_empty() {
+                return Err(Box::new(IoError::new(
+                    ErrorKind::PermissionDenied,
+                    format!("blocked non-public address for host {host:?}"),
+                )) as BoxError);
+            }
+            Ok(Box::new(public.into_iter()) as Addrs)
+        })
+    }
+}
+
+pub fn redirect_policy() -> redirect::Policy {
+    redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        match ensure_public_url(attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => {
+                tracing::warn!(
+                    url = %attempt.url(),
+                    %reason,
+                    "blocked redirect to non-public target"
+                );
+                attempt.error(reason)
+            }
+        }
+    })
+}
+
+pub fn ensure_public_url_str(url_str: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(url_str).map_err(|e| format!("invalid URL: {e}"))?;
+    ensure_public_url(&parsed)
+}
+
+pub fn ensure_public_url(url: &url::Url) -> Result<(), String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("blocked URL scheme: {}", url.scheme()));
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) if !is_public_ip_v4(ip) => {
+            Err(format!("blocked non-public IPv4 address: {ip}"))
+        }
+        Some(url::Host::Ipv6(ip)) if !is_public_ip_v6(ip) => {
+            Err(format!("blocked non-public IPv6 address: {ip}"))
+        }
+        Some(url::Host::Domain(host))
+            if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") =>
+        {
+            Err(format!("blocked localhost host: {host}"))
+        }
+        Some(_) => Ok(()),
+        None => Err("URL has no host".into()),
+    }
+}
+
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ip_v4(v4),
+        IpAddr::V6(v6) => is_public_ip_v6(v6),
+    }
+}
+
+fn is_public_ip_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64; // 100.64.0.0/10
+    let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0; // 192.0.0.0/24
+    let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19); // 198.18.0.0/15
+    let is_reserved = o[0] >= 240 || o[0] == 0;
+
+    !(is_cgnat
+        || is_ietf_protocol
+        || is_benchmark
+        || is_reserved
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || ip.is_unspecified())
+}
+
+fn is_public_ip_v6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_unicast_link_local() {
+        return false;
+    }
+    let seg = ip.segments();
+    let is_ula = (seg[0] & 0xfe00) == 0xfc00; // fc00::/7
+    let is_site_local = (seg[0] & 0xffc0) == 0xfec0; // fec0::/10 (deprecated)
+    let is_documentation = seg[0] == 0x2001 && seg[1] == 0x0db8; // 2001:db8::/32
+    if is_ula || is_site_local || is_documentation {
+        return false;
+    }
+    // IPv4-mapped / IPv4-compatible addresses inherit IPv4 restrictions.
+    if let Some(v4) = ip.to_ipv4() {
+        if !is_public_ip_v4(v4) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_non_public_ips() {
+        for addr in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd00:ec2::254",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(!is_public_ip(ip), "expected {addr} to be blocked");
+        }
+    }
+
+    #[test]
+    fn allows_public_ips() {
+        for addr in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(is_public_ip(ip), "expected {addr} to be allowed");
+        }
+    }
+
+    #[test]
+    fn blocks_non_public_url_targets() {
+        for url in [
+            "http://127.0.0.1/",
+            "http://localhost/",
+            "http://192.168.1.1/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:8080/",
+            "http://[fd00::1]/",
+            "file:///etc/passwd",
+            "ftp://example.com/file",
+        ] {
+            assert!(
+                ensure_public_url_str(url).is_err(),
+                "expected {url} to be blocked"
+            );
+        }
+        assert!(ensure_public_url_str("https://example.com/rss.xml").is_ok());
+        assert!(ensure_public_url_str("http://8.8.8.8/").is_ok());
+    }
+}

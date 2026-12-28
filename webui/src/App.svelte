@@ -5,6 +5,9 @@
 
   // --- State ---
   let tasks: { [key: string]: any } = $state({}); // Store fetched tasks {name: config}
+  // Last saved configuration for each task, used to undo unsaved edits.
+  // Kept as plain (non-reactive) deep-cloned snapshots.
+  let savedTasks: { [key: string]: any } = {};
   let selectedTaskName: string | null = $state(null);
   let isLoading = $state(true);
   let showNameInputModal = $state(false);
@@ -64,6 +67,32 @@
     loadTasks();
   }
 
+  // --- Config Snapshots / Undo ---
+  function cloneValue(value: any): any {
+    if (Array.isArray(value)) {
+      return value.map(cloneValue);
+    }
+    if (value && typeof value === "object") {
+      const copy: { [key: string]: any } = {};
+      for (const key of Object.keys(value)) {
+        copy[key] = cloneValue(value[key]);
+      }
+      return copy;
+    }
+    return value;
+  }
+
+  function cloneTaskConfig(config: any): any {
+    const copy = cloneValue(config ?? {});
+    delete copy.isNew;
+    delete copy.isModified;
+    return copy;
+  }
+
+  function storeSavedTask(taskName: string, config: any) {
+    savedTasks[taskName] = cloneTaskConfig(config);
+  }
+
   // --- Task Loading ---
   async function loadTasks() {
     isLoading = true;
@@ -79,14 +108,20 @@
         for (const name of sortedTaskNames) {
           sortedTasks[name] = rawTasks[name];
         }
+        savedTasks = {};
+        for (const name of sortedTaskNames) {
+          storeSavedTask(name, sortedTasks[name]);
+        }
         tasks = sortedTasks;
       } else {
         // If response is not a valid object (e.g., null, [], undefined, etc.), treat as no tasks
         console.warn("Received non-object or null/empty response for tasks, setting tasks to empty object. Response:", rawTasks);
+        savedTasks = {};
         tasks = {};
       }
     } catch (err) {
       // Error is handled in apiFetch, but ensure tasks is reset here too
+      savedTasks = {};
       tasks = {};
     }
   }
@@ -112,18 +147,19 @@
   }
 
   function handleTaskNameSubmit() {
-    if (!newTaskName.trim()) {
+    const taskName = newTaskName.trim();
+    if (!taskName) {
       nameInputError = "Task name cannot be empty.";
       return;
     }
 
-    if (checkTaskNameExists(newTaskName)) {
-      nameInputError = `Task "${newTaskName}" already exists.`;
+    if (checkTaskNameExists(taskName)) {
+      nameInputError = `Task "${taskName}" already exists.`;
       return;
     }
 
     // Create new task config with isNew flag
-    tasks[newTaskName] = {
+    tasks[taskName] = {
       interval: null,
       downloaders: [],
       feeds: [],
@@ -134,30 +170,49 @@
     };
 
     showNameInputModal = false;
-    selectedTaskName = newTaskName;
+    selectedTaskName = taskName;
+    newTaskName = taskName;
     nameInputError = "";
   }
 
   // --- Event Handlers from TaskDetail ---
-  function onTaskSaved(taskName: string) {
-    if (tasks[taskName]) {
-      tasks[taskName].isModified = false;
-    }
+  function applySavedTask(taskName: string, savedConfig?: any) {
+    if (!tasks[taskName]) return;
+    const baseConfig = savedConfig && typeof savedConfig === "object"
+      ? savedConfig
+      : tasks[taskName];
+    storeSavedTask(taskName, baseConfig);
+    tasks[taskName] = {
+      ...cloneTaskConfig(baseConfig),
+      isNew: false,
+      isModified: false,
+    };
+  }
+
+  function onTaskSaved(taskName: string, savedConfig?: any) {
+    applySavedTask(taskName, savedConfig);
   }
 
   function onTaskDeleted(taskName: string) {
     if (tasks[taskName]) {
       selectedTaskName = null;
       delete tasks[taskName];
+      delete savedTasks[taskName];
       tasks = { ...tasks };
     }
   }
 
-  function onTaskCreated(taskName: string) {
-    if (tasks[taskName]) {
-      tasks[taskName].isNew = false;
-      tasks[taskName].isModified = false;
-    }
+  function onTaskCreated(taskName: string, savedConfig?: any) {
+    applySavedTask(taskName, savedConfig);
+  }
+
+  function onTaskUndo(taskName: string) {
+    if (!tasks[taskName] || !savedTasks[taskName]) return;
+    tasks[taskName] = {
+      ...cloneTaskConfig(savedTasks[taskName]),
+      isNew: false,
+      isModified: false,
+    };
   }
 
   function onNewTaskCanceled(taskName: string) {
@@ -167,6 +222,7 @@
         selectedTaskName = null;
       }
       delete tasks[taskName];
+      delete savedTasks[taskName];
       tasks = { ...tasks };
     }
     // Reset new task name for next use
@@ -176,8 +232,11 @@
 
   function onTaskModified({ taskName, taskConfig, isModified }: { taskName: string; taskConfig: any; isModified: boolean }) {
     if (tasks[taskName]) {
-      tasks[taskName] = taskConfig;
-      tasks[taskName].isModified = isModified;
+      tasks[taskName] = {
+        ...taskConfig,
+        isNew: tasks[taskName].isNew,
+        isModified,
+      };
     }
   }
 
@@ -272,26 +331,28 @@
 
     <section class="main-content task-detail-panel">
       <h2>
-        {#if isAddingTask}
-          {newTaskName || "New Task"} Details
-        {:else if selectedTaskName}
+        {#if selectedTaskName}
           {selectedTaskName} Details
         {:else}
           Details
         {/if}
       </h2>
-      {#if isAddingTask}
-        <TaskDetail
-          isNew={true}
-          taskName={newTaskName}
-          taskConfig={tasks[newTaskName]}
-          {apiFetch}
-          onTaskSaved={onTaskCreated}
-          {onNewTaskCanceled}
-          {onTaskModified}
-        />
+      {#if isAddingTask && selectedTaskName}
+        {#key selectedTaskName}
+          <TaskDetail
+            isNew={true}
+            taskName={selectedTaskName}
+            taskConfig={tasks[selectedTaskName]}
+            {apiFetch}
+            onTaskSaved={onTaskCreated}
+            {onNewTaskCanceled}
+            {onTaskModified}
+          />
+        {/key}
       {:else if selectedTaskName && tasks[selectedTaskName]}
-        <TaskDetail isNew={false} taskName={selectedTaskName} taskConfig={tasks[selectedTaskName]} {apiFetch} {onTaskSaved} {onTaskDeleted} {onTaskModified} />
+        {#key selectedTaskName}
+          <TaskDetail isNew={false} taskName={selectedTaskName} taskConfig={tasks[selectedTaskName]} {apiFetch} {onTaskSaved} {onTaskDeleted} {onTaskModified} {onTaskUndo} />
+        {/key}
       {:else if selectedTaskName}
         <div class="empty-state">
           <div class="loading-spinner"></div>

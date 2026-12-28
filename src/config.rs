@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fmt, path::Path};
+use std::{fmt, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -6,8 +6,9 @@ use crate::zhconv;
 
 // ── YAML config structs ────────────────────────────────────────────
 
-/// Top-level mapping: task name → task config
-pub type Config = HashMap<String, TaskConfig>;
+/// Top-level mapping: task name → task config.
+/// IndexMap preserves the user's task order across API writes.
+pub type Config = indexmap::IndexMap<String, TaskConfig>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskConfig {
@@ -88,13 +89,13 @@ pub struct DownloaderConfig {
 impl DownloaderConfig {
     pub fn mask_credentials(&self) -> Self {
         let mut masked = self.clone();
-        if masked.token.is_some() {
+        if masked.token.as_deref().is_some_and(|s| !s.is_empty()) {
             masked.token = Some("******".into());
         }
-        if masked.username.is_some() {
+        if masked.username.as_deref().is_some_and(|s| !s.is_empty()) {
             masked.username = Some("******".into());
         }
-        if masked.password.is_some() {
+        if masked.password.as_deref().is_some_and(|s| !s.is_empty()) {
             masked.password = Some("******".into());
         }
         masked
@@ -142,10 +143,23 @@ pub struct ParsedDownloader {
     pub download_dir: Option<String>,
 }
 
+/// Include filter state. `include: []` and `include: [""]` have
+/// intentionally different meanings and must not collapse into the same
+/// representation after keyword normalization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IncludeFilter {
+    /// No include restriction: download everything not excluded.
+    All,
+    /// Explicit pause: download nothing.
+    None,
+    /// One or more AND-groups; match if any group matches.
+    Groups(Vec<Vec<String>>),
+}
+
 /// Pre-split filter keywords for O(1) evaluation (no split/trim per entry).
 #[derive(Debug, Clone)]
 pub struct ParsedFilterConfig {
-    pub include: Vec<Vec<String>>,
+    pub include: IncludeFilter,
     pub exclude: Vec<Vec<String>>,
 }
 
@@ -200,7 +214,37 @@ pub fn load_config(path: &Path, cli_interval_min: u64) -> anyhow::Result<Vec<Par
     Ok(tasks)
 }
 
+/// Validate a task configuration without running it.
+pub fn validate_task_config(name: &str, tc: &TaskConfig) -> anyhow::Result<()> {
+    parse_task(name.to_owned(), tc.clone(), 0).map(|_| ())
+}
+
 fn parse_task(name: String, tc: TaskConfig, cli_interval_min: u64) -> anyhow::Result<ParsedTask> {
+    if tc.downloaders.is_empty() {
+        anyhow::bail!("task {name:?}: must specify at least one downloader");
+    }
+    if tc.feeds.0.is_empty() {
+        anyhow::bail!("task {name:?}: must specify at least one feed");
+    }
+    for feed in &tc.feeds.0 {
+        let parsed = url::Url::parse(feed)
+            .map_err(|e| anyhow::anyhow!("task {name:?}: invalid feed URL {feed:?}: {e}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            anyhow::bail!("task {name:?}: feed URL must be an absolute http/https URL: {feed:?}");
+        }
+    }
+    if let Some(ext) = &tc.extracter {
+        let tag = ext.tag.to_lowercase();
+        if !matches!(
+            tag.as_str(),
+            "title" | "link" | "description" | "enclosure" | "guid"
+        ) {
+            anyhow::bail!("task {name:?}: unknown extracter tag {:?}", ext.tag);
+        }
+        regex::Regex::new(&ext.pattern)
+            .map_err(|e| anyhow::anyhow!("task {name:?}: invalid extracter pattern: {e}"))?;
+    }
+
     let interval_min = tc.interval.unwrap_or(0);
     let interval_min = if interval_min > 0 {
         interval_min
@@ -218,10 +262,14 @@ fn parse_task(name: String, tc: TaskConfig, cli_interval_min: u64) -> anyhow::Re
         .map_err(|e| anyhow::anyhow!("task {name:?}: {e}"))?;
 
     // Normalize filter keywords: lowercase + traditional→simplified, pre-split groups
-    let filter = tc.filter.map(|f| ParsedFilterConfig {
-        include: split_filter_keywords(&f.include),
-        exclude: split_filter_keywords(&f.exclude),
-    });
+    let filter = match &tc.filter {
+        Some(f) => Some(parse_filter(f).map_err(|e| anyhow::anyhow!("task {name:?}: {e}"))?),
+        None => None,
+    };
+
+    let interval_secs = interval_min
+        .checked_mul(60)
+        .ok_or_else(|| anyhow::anyhow!("task {name:?}: interval is too large"))?;
 
     Ok(ParsedTask {
         name,
@@ -229,7 +277,7 @@ fn parse_task(name: String, tc: TaskConfig, cli_interval_min: u64) -> anyhow::Re
         downloaders,
         filter,
         extracter: tc.extracter,
-        interval_secs: interval_min * 60,
+        interval_secs,
     })
 }
 
@@ -255,15 +303,15 @@ fn parse_downloader(dl: &DownloaderConfig) -> anyhow::Result<ParsedDownloader> {
         _ => DEFAULT_ARIA2C_PORT,
     });
 
-    let rpc_path = dl
-        .rpc_path
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(match rpc_type.as_str() {
-            "transmission" => DEFAULT_TRANSMISSION_RPC_PATH,
-            "aria2c" => DEFAULT_ARIA2C_RPC_PATH,
-            _ => "",
-        });
+    let rpc_path =
+        dl.rpc_path
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(match rpc_type.as_str() {
+                "transmission" => DEFAULT_TRANSMISSION_RPC_PATH,
+                "aria2c" => DEFAULT_ARIA2C_RPC_PATH,
+                _ => "",
+            });
 
     let rpc_path = if rpc_path.is_empty() || rpc_path.starts_with('/') {
         rpc_path.to_owned()
@@ -298,27 +346,177 @@ pub fn read_config_raw(path: &Path) -> anyhow::Result<Config> {
     serde_yaml::from_str(&yaml).map_err(|e| anyhow::anyhow!("failed to parse config: {}", e))
 }
 
+fn parse_filter(filter: &FilterConfig) -> anyhow::Result<ParsedFilterConfig> {
+    let include = match filter.include.as_slice() {
+        [] => IncludeFilter::All,
+        [only] if only.is_empty() => IncludeFilter::None,
+        _ => IncludeFilter::Groups(split_filter_keywords(&filter.include, "include")?),
+    };
+    let exclude = split_filter_keywords(&filter.exclude, "exclude")?;
+    Ok(ParsedFilterConfig { include, exclude })
+}
+
 /// Normalize and pre-split keyword groups (comma-separated strings → Vec<Vec<String>>).
 /// Each group is t2s + lowered + split + trimmed. Done once at parse time to avoid
 /// repeated split/trim on every feed entry evaluation.
-fn split_filter_keywords(groups: &[String]) -> Vec<Vec<String>> {
-    groups
-        .iter()
-        .map(|kw| {
-            zhconv::normalize(kw)
-                .split(',')
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .collect()
+///
+/// Empty/blank groups are rejected because they would otherwise mean different
+/// things depending on list length (especially `include: ["", "foo"]`).
+fn split_filter_keywords(groups: &[String], field: &str) -> anyhow::Result<Vec<Vec<String>>> {
+    let mut parsed = Vec::with_capacity(groups.len());
+    for (idx, kw) in groups.iter().enumerate() {
+        let keywords: Vec<String> = zhconv::normalize(kw)
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if keywords.is_empty() {
+            anyhow::bail!(
+                "filter {field} group #{} is empty or contains no keywords: {:?}",
+                idx + 1,
+                kw
+            );
+        }
+        parsed.push(keywords);
+    }
+    Ok(parsed)
+}
+
+/// Apply restrictive permissions to a written config/cache temp file.
+#[cfg(unix)]
+fn apply_private_permissions(
+    path: &Path,
+    existing: Option<std::fs::Permissions>,
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let permissions = existing.unwrap_or_else(|| std::fs::Permissions::from_mode(0o600));
+    std::fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn apply_private_permissions(
+    _path: &Path,
+    _existing: Option<std::fs::Permissions>,
+) -> anyhow::Result<()> {
+    Ok(())
 }
 
 /// Write a `Config` map back to the YAML file atomically (tmp + rename).
 pub fn write_config_raw(path: &Path, config: &Config) -> anyhow::Result<()> {
     let yaml = serde_yaml::to_string(config)?;
     let tmp = path.with_extension("tmp");
+    let existing_permissions = std::fs::metadata(path).ok().map(|m| m.permissions());
     std::fs::write(&tmp, &yaml)?;
-    std::fs::rename(&tmp, path)?;
+    if let Err(e) = apply_private_permissions(&tmp, existing_permissions) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::anyhow!("failed to rename config file: {e}")
+    })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_task() -> TaskConfig {
+        serde_yaml::from_str(
+            "downloaders:\n- type: aria2c\nfeeds:\n- https://example.com/rss.xml\n",
+        )
+        .expect("valid task")
+    }
+
+    #[test]
+    fn validates_good_task() {
+        let tc = base_task();
+        assert!(validate_task_config("ok", &tc).is_ok());
+    }
+
+    #[test]
+    fn rejects_unknown_downloader() {
+        let mut tc = base_task();
+        tc.downloaders[0].downloader_type = "bogus".into();
+        assert!(validate_task_config("bad", &tc).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_feed_url() {
+        let mut tc = base_task();
+        tc.feeds.0 = vec!["".into()];
+        assert!(validate_task_config("bad", &tc).is_err());
+        tc.feeds.0 = vec!["file:///etc/passwd".into()];
+        assert!(validate_task_config("bad", &tc).is_err());
+    }
+
+    fn with_filter(yaml_filter: &str) -> TaskConfig {
+        let yaml = format!(
+            "downloaders:\n- type: aria2c\nfeeds:\n- https://example.com/rss.xml\n{yaml_filter}"
+        );
+        serde_yaml::from_str(&yaml).expect("valid task yaml")
+    }
+
+    #[test]
+    fn parses_filter_include_modes() {
+        let all = with_filter("filter:\n  include: []\n");
+        let parsed = parse_task("t".into(), all, 0).unwrap();
+        assert!(matches!(parsed.filter.unwrap().include, IncludeFilter::All));
+
+        let none = with_filter("filter:\n  include:\n  - \"\"\n");
+        let parsed = parse_task("t".into(), none, 0).unwrap();
+        assert!(matches!(
+            parsed.filter.unwrap().include,
+            IncludeFilter::None
+        ));
+
+        let groups = with_filter("filter:\n  include:\n  - \"1080p, hevc\"\n  - \"720p\"\n");
+        let parsed = parse_task("t".into(), groups, 0).unwrap();
+        match parsed.filter.unwrap().include {
+            IncludeFilter::Groups(g) => {
+                assert_eq!(g, vec![vec!["1080p", "hevc"], vec!["720p"]]);
+            }
+            other => panic!("unexpected include mode: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_empty_filter_groups() {
+        let mixed = with_filter("filter:\n  include:\n  - \"\"\n  - \"foo\"\n");
+        assert!(validate_task_config("bad", &mixed).is_err());
+
+        let double_empty = with_filter("filter:\n  include:\n  - \"\"\n  - \"\"\n");
+        assert!(validate_task_config("bad", &double_empty).is_err());
+
+        let empty_exclude = with_filter("filter:\n  exclude:\n  - \"\"\n");
+        assert!(validate_task_config("bad", &empty_exclude).is_err());
+    }
+
+    #[test]
+    fn preserves_task_order_when_serializing() {
+        let yaml = "z_task:\n  downloaders:\n  - type: aria2c\n  feeds:\n  - https://example.com/z.xml\na_task:\n  downloaders:\n  - type: aria2c\n  feeds:\n  - https://example.com/a.xml\n";
+        let cfg: Config = serde_yaml::from_str(yaml).expect("valid config");
+        let out = serde_yaml::to_string(&cfg).expect("serialize config");
+        let z = out.find("z_task").expect("z_task present");
+        let a = out.find("a_task").expect("a_task present");
+        assert!(z < a, "task order should be preserved: {out}");
+    }
+
+    #[test]
+    fn rejects_invalid_extracter_regex_and_tag() {
+        let mut tc = base_task();
+        tc.extracter = Some(ExtracterConfig {
+            tag: "title".into(),
+            pattern: "(".into(),
+        });
+        assert!(validate_task_config("bad", &tc).is_err());
+
+        tc.extracter = Some(ExtracterConfig {
+            tag: "unknown".into(),
+            pattern: "abc".into(),
+        });
+        assert!(validate_task_config("bad", &tc).is_err());
+    }
 }

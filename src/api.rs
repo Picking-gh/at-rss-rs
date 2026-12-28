@@ -187,14 +187,8 @@ async fn create_task(
     if name.is_empty() {
         return Err(AppError::bad_request("Task name cannot be empty"));
     }
-    if req.config.downloaders.is_empty() {
-        return Err(AppError::bad_request(
-            "Task must have at least one downloader",
-        ));
-    }
-    if req.config.feeds.0.is_empty() {
-        return Err(AppError::bad_request("Task must have at least one feed"));
-    }
+    config::validate_task_config(&name, &req.config)
+        .map_err(|e| AppError::bad_request(format!("{e:#}")))?;
 
     let _lock = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut config = config::read_config_raw(&state.config_path)?;
@@ -230,14 +224,8 @@ async fn update_task(
     Path(name): Path<String>,
     Json(mut incoming): Json<crate::config::TaskConfig>,
 ) -> Result<Json<crate::config::TaskConfig>, AppError> {
-    if incoming.downloaders.is_empty() {
-        return Err(AppError::bad_request(
-            "Task must have at least one downloader",
-        ));
-    }
-    if incoming.feeds.0.is_empty() {
-        return Err(AppError::bad_request("Task must have at least one feed"));
-    }
+    config::validate_task_config(&name, &incoming)
+        .map_err(|e| AppError::bad_request(format!("{e:#}")))?;
 
     let _lock = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut config = config::read_config_raw(&state.config_path)?;
@@ -254,23 +242,40 @@ async fn update_task(
     }
     for dl in incoming.downloaders.iter_mut() {
         let existing_dl = existing.downloaders.iter().find(|ed| {
-            ed.downloader_type == dl.downloader_type && ed.host == dl.host && ed.port == dl.port
+            ed.downloader_type.eq_ignore_ascii_case(&dl.downloader_type)
+                && ed.host == dl.host
+                && ed.port == dl.port
         });
         if let Some(existing_dl) = existing_dl {
             if is_preserve(dl.token.as_deref()) {
                 dl.token = existing_dl.token.clone();
             }
-            if dl.downloader_type == "transmission" || dl.downloader_type == "qbittorrent" {
+            if dl.downloader_type.eq_ignore_ascii_case("transmission")
+                || dl.downloader_type.eq_ignore_ascii_case("qbittorrent")
+            {
                 if is_preserve(dl.username.as_deref()) {
                     dl.username = existing_dl.username.clone();
                 }
                 if is_preserve(dl.password.as_deref()) {
                     dl.password = existing_dl.password.clone();
                 }
-            } else {
-                // aria2c doesn't use username/password — never preserve these
-                dl.username = None;
-                dl.password = None;
+            }
+        }
+
+        // Normalize credentials for this downloader type and turn empty strings
+        // or leftover masks into None so they aren't persisted or re-masked.
+        if dl.downloader_type.eq_ignore_ascii_case("aria2c") {
+            dl.username = None;
+            dl.password = None;
+        } else {
+            dl.token = None;
+        }
+        for field in [&mut dl.token, &mut dl.username, &mut dl.password] {
+            if field
+                .as_deref()
+                .is_some_and(|s| s.is_empty() || s == "******")
+            {
+                *field = None;
             }
         }
     }
@@ -289,7 +294,7 @@ async fn delete_task(
     let _lock = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut config = config::read_config_raw(&state.config_path)?;
 
-    if config.remove(&name).is_none() {
+    if config.shift_remove(&name).is_none() {
         return Err(AppError::not_found(format!("Task '{name}' not found")));
     }
 

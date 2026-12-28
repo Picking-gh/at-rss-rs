@@ -39,7 +39,7 @@
     <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="modal-title">
       <header class="modal-header">
         <h2 id="modal-title">{title}</h2>
-        <button class="close-button" onclick={closeModal} aria-label="Close modal">&times;</button>
+        <button type="button" class="close-button" onclick={closeModal} aria-label="Close modal">&times;</button>
       </header>
       <section class="modal-body">
          {@render body?.()}

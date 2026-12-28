@@ -6,7 +6,7 @@ use regex::Regex;
 use tracing::{debug, warn};
 
 use crate::{
-    config::{ExtracterConfig, ParsedFilterConfig},
+    config::{ExtracterConfig, IncludeFilter, ParsedFilterConfig},
     zhconv,
 };
 
@@ -42,6 +42,43 @@ enum UrlResult {
     Skip,
 }
 
+/// Maximum feed body size (10 MiB), to bound memory on untrusted feeds.
+const MAX_FEED_SIZE: usize = 10 << 20;
+
+enum LimitedBodyError {
+    TooLarge,
+    Read(reqwest::Error),
+}
+
+async fn read_body_limited(
+    mut resp: reqwest::Response,
+    max: usize,
+) -> Result<Vec<u8>, LimitedBodyError> {
+    if let Some(len) = resp.content_length() {
+        if len > max as u64 {
+            return Err(LimitedBodyError::TooLarge);
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(LimitedBodyError::Read)? {
+        if body.len().saturating_add(chunk.len()) > max {
+            return Err(LimitedBodyError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn is_torrent_url(url: &str) -> bool {
+    if url.starts_with("magnet:") {
+        return true;
+    }
+    match url::Url::parse(url) {
+        Ok(parsed) => parsed.path().to_ascii_lowercase().ends_with(".torrent"),
+        Err(_) => url.to_ascii_lowercase().ends_with(".torrent"),
+    }
+}
+
 /// Fetches and parses an RSS/Atom feed, then processes items.
 pub struct FeedParser {
     pub(crate) items: Vec<Entry>,
@@ -62,6 +99,11 @@ impl FeedParser {
         filter: Option<ParsedFilterConfig>,
         extracter: Option<ExtracterConfig>,
     ) -> anyhow::Result<Option<Self>> {
+        if let Err(reason) = crate::ssrf::ensure_public_url_str(feed_url) {
+            warn!(url = %feed_url, %reason, "blocked feed URL");
+            return Ok(None);
+        }
+
         let resp = match client.get(feed_url).send().await {
             Ok(r) => r,
             Err(e) => {
@@ -70,9 +112,19 @@ impl FeedParser {
             }
         };
 
-        let body = match resp.bytes().await {
+        let status = resp.status();
+        if !status.is_success() {
+            warn!(url = %feed_url, %status, "feed fetch returned non-2xx status");
+            return Ok(None);
+        }
+
+        let body = match read_body_limited(resp, MAX_FEED_SIZE).await {
             Ok(b) => b,
-            Err(e) => {
+            Err(LimitedBodyError::TooLarge) => {
+                warn!(url = %feed_url, "feed body exceeds {MAX_FEED_SIZE} bytes, skipping");
+                return Ok(None);
+            }
+            Err(LimitedBodyError::Read(e)) => {
                 warn!(url = %feed_url, "failed to read feed body: {e}");
                 return Ok(None);
             }
@@ -143,22 +195,13 @@ impl FeedParser {
             }
         }
 
-        if filter.include.is_empty() {
-            return false; // empty include → download everything
+        match &filter.include {
+            IncludeFilter::All => false,
+            IncludeFilter::None => true,
+            IncludeFilter::Groups(groups) => !groups
+                .iter()
+                .any(|kw_group| all_keywords_match(&title, kw_group)),
         }
-        // Empty string placeholder = intentional "download nothing" (frontend
-        // sets this when user clears all keywords and chooses safety).
-        // An empty string can never match a real title and cannot be typed in
-        // the Web UI (validated against empty input).
-        if filter.include.len() == 1 && filter.include[0].is_empty() {
-            return true;
-        }
-        for kw_group in &filter.include {
-            if all_keywords_match(&title, kw_group) {
-                return false; // matched → keep
-            }
-        }
-        true // no include group matched → skip
     }
 
     // ── Trick mode (extracter) ──────────────────────────────────────
@@ -210,10 +253,12 @@ impl FeedParser {
                     let is_torrent = mc
                         .content_type
                         .as_ref()
-                        .map(|mime| mime.as_str() == "application/x-bittorrent")
+                        .map(|mime| {
+                            mime.as_str()
+                                .eq_ignore_ascii_case("application/x-bittorrent")
+                        })
                         .unwrap_or(false)
-                        || url.starts_with("magnet:")
-                        || url.ends_with(".torrent");
+                        || is_torrent_url(url);
                     if is_torrent {
                         found_enclosure = true;
                         match self.handle_torrent_url(url, known_hashes) {
@@ -232,10 +277,9 @@ impl FeedParser {
             let is_torrent = link
                 .media_type
                 .as_deref()
-                .map(|mt| mt == "application/x-bittorrent")
+                .map(|mt| mt.eq_ignore_ascii_case("application/x-bittorrent"))
                 .unwrap_or(false)
-                || link.href.starts_with("magnet:")
-                || link.href.ends_with(".torrent");
+                || is_torrent_url(&link.href);
 
             if is_torrent {
                 found_enclosure = true;
@@ -312,6 +356,11 @@ const MAX_TORRENT_SIZE: usize = 10 << 20;
 /// Download a .torrent file from `url`, compute its info-hash.
 /// Uses the provided `client` for connection reuse.
 pub async fn download_torrent(client: &reqwest::Client, url: &str) -> Option<Vec<String>> {
+    if let Err(reason) = crate::ssrf::ensure_public_url_str(url) {
+        warn!(%url, %reason, "blocked torrent URL");
+        return Some(vec![]);
+    }
+
     let resp = match client.get(url).send().await {
         Ok(r) => r,
         Err(e) => {
@@ -331,18 +380,24 @@ pub async fn download_torrent(client: &reqwest::Client, url: &str) -> Option<Vec
         return None; // server error — may retry
     }
 
-    let bytes = match resp.bytes().await {
-        Ok(b) if b.len() <= MAX_TORRENT_SIZE => b,
-        Ok(b) => {
-            warn!(%url, size = b.len(), "torrent file too large");
+    let bytes = match read_body_limited(resp, MAX_TORRENT_SIZE).await {
+        Ok(b) => b,
+        Err(LimitedBodyError::TooLarge) => {
+            warn!(%url, "torrent file too large");
             return Some(vec![]);
         }
-        Err(e) => {
+        Err(LimitedBodyError::Read(e)) => {
             warn!(%url, %e, "failed to read torrent body");
             return None;
         }
     };
-    crate::bencode::extract_infohash(&bytes)
+    match crate::bencode::extract_infohash(&bytes) {
+        Some(hashes) => Some(hashes),
+        None => {
+            warn!(%url, "torrent file is malformed, skipping permanently");
+            Some(vec![])
+        }
+    }
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -373,7 +428,18 @@ fn get_tag_values(entry: &Entry, tag: &str) -> Vec<String> {
             .map(|s| vec![s.content.clone()])
             .unwrap_or_default(),
         "guid" => vec![entry.id.clone()],
-        "enclosure" => entry.links.iter().map(|l| l.href.clone()).collect(),
+        "enclosure" => entry
+            .links
+            .iter()
+            .map(|l| l.href.clone())
+            .chain(
+                entry
+                    .media
+                    .iter()
+                    .flat_map(|m| m.content.iter())
+                    .filter_map(|c| c.url.as_ref().map(|u| u.to_string())),
+            )
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -477,4 +543,62 @@ fn base32_decode(s: &str) -> anyhow::Result<Vec<u8>> {
         }
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_torrent_urls_with_query_and_case() {
+        assert!(is_torrent_url("https://example.com/a.torrent"));
+        assert!(is_torrent_url("https://example.com/a.torrent?token=abc"));
+        assert!(is_torrent_url("https://example.com/a.TORRENT#x"));
+        assert!(is_torrent_url("magnet:?xt=urn:btih:abc"));
+        assert!(!is_torrent_url("https://example.com/a.mp4"));
+        assert!(!is_torrent_url("https://example.com/torrent"));
+    }
+
+    fn parser_with_filter(filter: ParsedFilterConfig) -> FeedParser {
+        FeedParser {
+            items: Vec::new(),
+            filter: Some(filter),
+            extracter: None,
+        }
+    }
+
+    #[test]
+    fn filter_include_modes_behave_explicitly() {
+        let all = parser_with_filter(ParsedFilterConfig {
+            include: IncludeFilter::All,
+            exclude: vec![],
+        });
+        assert!(!all.should_skip("anything"));
+
+        let none = parser_with_filter(ParsedFilterConfig {
+            include: IncludeFilter::None,
+            exclude: vec![],
+        });
+        assert!(none.should_skip("anything"));
+
+        let groups = parser_with_filter(ParsedFilterConfig {
+            include: IncludeFilter::Groups(vec![
+                vec!["1080p".into(), "hevc".into()],
+                vec!["720p".into()],
+            ]),
+            exclude: vec![vec!["batch".into()]],
+        });
+        assert!(!groups.should_skip("Show 1080p HEVC"));
+        assert!(!groups.should_skip("Show 720p"));
+        assert!(groups.should_skip("Show 1080p"));
+        assert!(groups.should_skip("Show 720p batch"));
+        assert!(groups.should_skip("Show 480p"));
+    }
+
+    #[test]
+    fn normalizes_hex_and_base32_hashes() {
+        let hex = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(normalize_infohash(hex).unwrap(), hex);
+        assert!(normalize_infohash("zz").is_err());
+    }
 }
