@@ -206,14 +206,14 @@
       </div>
       <div class="bottom-action-spacer"></div>
       <div class="bottom-action-right">
-        {#if taskConfig?.isModified || isNew}
-          <button type="submit" class="button primary-button">
-            {isNew ? "Create Task" : "Save Changes"}
-          </button>
-        {/if}
         {#if !isNew && taskConfig?.isModified}
           <button type="button" class="button secondary-button" onclick={handleUndo}>
-            Undo Changes
+            Undo
+          </button>
+        {/if}
+        {#if taskConfig?.isModified || isNew}
+          <button type="submit" class="button primary-button">
+            {isNew ? "Create Task" : "Save"}
           </button>
         {/if}
         {#if !isNew}

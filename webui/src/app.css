@@ -1106,6 +1106,8 @@ h4 {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: var(--spacing-md);
+  flex-wrap: wrap;
   margin-top: auto;
   padding-top: var(--spacing-md);
   border-top: 1px solid var(--border-color);
@@ -1119,16 +1121,21 @@ h4 {
   display: flex;
   align-items: center;
   gap: var(--spacing-md);
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .bottom-action-spacer {
-  flex: 1;
+  flex: 1 1 var(--spacing-md);
+  min-width: 0;
 }
 
 .bottom-action-right {
   display: flex;
   gap: var(--spacing-sm);
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
 }
 
 .interval-control {
@@ -1349,6 +1356,7 @@ h4 {
 
   .bottom-action-left {
     order: 2;
+    flex-wrap: wrap;
   }
 
   .bottom-action-right {
@@ -1356,6 +1364,7 @@ h4 {
     display: flex;
     flex-direction: column;
     gap: var(--spacing-sm);
+    align-items: stretch;
   }
 
   .bottom-action-spacer {
