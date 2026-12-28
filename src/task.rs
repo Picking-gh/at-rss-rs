@@ -7,7 +7,7 @@ use crate::{
     cache::Cache,
     config::ParsedTask,
     downloader::DownloaderClient,
-    feed::{self, EntryAction, FeedParser, TorrentItem},
+    feed::{self, EntryAction, FeedFetchResult, FeedParser, TorrentItem},
 };
 
 /// A task that runs serially on a fixed interval.
@@ -24,10 +24,12 @@ pub struct ScheduledTask {
     /// True until the first execution completes. First fetch uses
     /// `ignore_processed=false` to re-evaluate all entries.
     first_fetch: bool,
+    /// Explicit opt-in for local/private feed and torrent URLs.
+    allow_private_network: bool,
 }
 
 impl ScheduledTask {
-    pub fn from_parsed(pt: ParsedTask) -> Self {
+    pub fn from_parsed(pt: ParsedTask, allow_private_network: bool) -> Self {
         let auto_clean_up: Vec<bool> = pt.downloaders.iter().map(|d| d.auto_clean_up).collect();
         let downloaders: Vec<DownloaderClient> =
             pt.downloaders.iter().map(DownloaderClient::new).collect();
@@ -42,6 +44,7 @@ impl ScheduledTask {
             interval_secs: pt.interval_secs,
             next_run: Instant::now(),
             first_fetch: true,
+            allow_private_network,
         }
     }
 
@@ -55,12 +58,16 @@ impl ScheduledTask {
         for attempt in 0..3u32 {
             match do_fetch(self, cache, http_client, ignore_processed).await {
                 Ok(()) => break,
-                Err(e) if attempt < 2 => {
+                Err(FetchFailure::Retryable(e)) if attempt < 2 => {
                     warn!(name = %self.name, attempt = attempt + 1, %e, "fetch failed, retrying");
                     tokio::time::sleep(std::time::Duration::from_secs(attempt as u64 + 1)).await;
                 }
-                Err(e) => {
+                Err(FetchFailure::Retryable(e)) => {
                     error!(name = %self.name, %e, "fetch failed after 3 retries");
+                }
+                Err(FetchFailure::Permanent(e)) => {
+                    error!(name = %self.name, %e, "fetch failed permanently, not retrying this cycle");
+                    break;
                 }
             }
         }
@@ -80,18 +87,24 @@ impl ScheduledTask {
     }
 }
 
+enum FetchFailure {
+    Retryable(anyhow::Error),
+    Permanent(anyhow::Error),
+}
+
 async fn do_fetch(
     task: &ScheduledTask,
     cache: &Arc<Mutex<Cache>>,
     http_client: &reqwest::Client,
     ignore_processed: bool,
-) -> anyhow::Result<()> {
+) -> Result<(), FetchFailure> {
     // ── Phase 1: snapshot known hashes (brief lock) ─────────────────
     let cached_hashes = { cache.lock().await.all_info_hashes() };
     let mut known_hashes = (*cached_hashes).clone();
 
     let mut feeds_processed = 0usize;
     let mut last_feed_err: Option<anyhow::Error> = None;
+    let mut permanent_feed_err: Option<anyhow::Error> = None;
 
     // ── Phase 2: process each feed serially ─────────────────────────
     let filter = task.filter.clone();
@@ -102,17 +115,32 @@ async fn do_fetch(
         // bulk-cloning the entire cache upfront.
         let processed = { cache.lock().await.get(feed_url) };
 
-        let parser =
-            FeedParser::fetch(feed_url, http_client, filter.clone(), extracter.clone()).await;
+        let parser = FeedParser::fetch(
+            feed_url,
+            http_client,
+            filter.clone(),
+            extracter.clone(),
+            task.allow_private_network,
+        )
+        .await;
 
         let parser = match parser {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                last_feed_err = Some(anyhow::anyhow!("failed to fetch feed: {feed_url}"));
-                warn!(url = %feed_url, "skipping feed");
+            Ok(FeedFetchResult::Fetched(p)) => p,
+            Ok(FeedFetchResult::Retryable) => {
+                let redacted = crate::ssrf::redact_url(feed_url);
+                last_feed_err = Some(anyhow::anyhow!("failed to fetch feed: {redacted}"));
+                warn!(url = %redacted, "skipping feed");
                 continue;
             }
-            Err(e) => return Err(e),
+            Ok(FeedFetchResult::Permanent) => {
+                let redacted = crate::ssrf::redact_url(feed_url);
+                permanent_feed_err = Some(anyhow::anyhow!(
+                    "failed permanently to fetch feed: {redacted}"
+                ));
+                warn!(url = %redacted, "skipping feed permanently for this cycle");
+                continue;
+            }
+            Err(e) => return Err(FetchFailure::Retryable(e)),
         };
         feeds_processed += 1;
 
@@ -140,11 +168,11 @@ async fn do_fetch(
                         if !hashes.is_empty() {
                             let all_known = hashes.iter().all(|h| known_hashes.contains(h));
                             if all_known {
-                                debug!(%url, ?hashes, "torrent hash already known from cache, skipping");
+                                debug!(url = %crate::ssrf::redact_url(&url), ?hashes, "torrent hash already known from cache, skipping");
                                 new_items.insert(guid, hashes.clone());
                                 continue;
                             }
-                            info!(%url, ?hashes, "using cached torrent hash");
+                            info!(url = %crate::ssrf::redact_url(&url), ?hashes, "using cached torrent hash");
                             torrents_to_add.push((
                                 guid,
                                 TorrentItem {
@@ -155,22 +183,24 @@ async fn do_fetch(
                             continue;
                         }
                         if ignore_processed {
-                            debug!(%url, "previously skipped, skipping");
+                            debug!(url = %crate::ssrf::redact_url(&url), "previously skipped, skipping");
                             new_items.insert(guid, vec![]);
                             continue;
                         }
                     }
-                    match feed::download_torrent(http_client, &url).await {
+                    match feed::download_torrent(http_client, &url, task.allow_private_network)
+                        .await
+                    {
                         Some(hashes) if hashes.is_empty() => {
                             new_items.insert(guid, vec![]);
                         }
                         Some(hashes) => {
                             let all_known = hashes.iter().all(|h| known_hashes.contains(h));
                             if all_known {
-                                debug!(%url, ?hashes, "torrent hash already known, skipping");
+                                debug!(url = %crate::ssrf::redact_url(&url), ?hashes, "torrent hash already known, skipping");
                                 new_items.insert(guid, hashes);
                             } else {
-                                debug!(%url, ?hashes, "found torrent");
+                                debug!(url = %crate::ssrf::redact_url(&url), ?hashes, "found torrent");
                                 torrents_to_add.push((
                                     guid,
                                     TorrentItem {
@@ -181,7 +211,7 @@ async fn do_fetch(
                             }
                         }
                         None => {
-                            warn!(%url, "torrent download failed (transient), will retry");
+                            warn!(url = %crate::ssrf::redact_url(&url), "torrent download failed (transient), will retry");
                         }
                     }
                 }
@@ -222,15 +252,18 @@ async fn do_fetch(
             c.remove_not_in(feed_url, &valid);
             c.set(feed_url, &new_items, ignore_processed);
         }
-        info!(url = %feed_url, total = parser.items.len(), added = added_count, cached = new_items.len(), "feed processed");
+        info!(url = %crate::ssrf::redact_url(feed_url), total = parser.items.len(), added = added_count, cached = new_items.len(), "feed processed");
     }
 
     // Flush after all feeds processed
     cache.lock().await.flush();
 
     if feeds_processed == 0 && !task.feeds.is_empty() {
+        if let Some(err) = permanent_feed_err {
+            return Err(FetchFailure::Permanent(err));
+        }
         let err = last_feed_err.unwrap_or_else(|| anyhow::anyhow!("all feeds failed to fetch"));
-        return Err(err);
+        return Err(FetchFailure::Retryable(err));
     }
     Ok(())
 }
@@ -243,7 +276,7 @@ async fn try_add(clients: &[DownloaderClient], torrent: &TorrentItem) -> bool {
                 return true;
             }
             Err(e) => {
-                warn!(url = %torrent.url, %e, "failed to add torrent");
+                warn!(url = %crate::ssrf::redact_url(&torrent.url), %e, "failed to add torrent");
             }
         }
     }

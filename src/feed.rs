@@ -79,6 +79,19 @@ fn is_torrent_url(url: &str) -> bool {
     }
 }
 
+/// Result of a feed fetch, distinguishing retryable and permanent failures.
+pub enum FeedFetchResult {
+    Fetched(FeedParser),
+    Retryable,
+    Permanent,
+}
+
+fn is_permanent_feed_status(status: reqwest::StatusCode) -> bool {
+    status.is_client_error()
+        && status != reqwest::StatusCode::REQUEST_TIMEOUT
+        && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
 /// Fetches and parses an RSS/Atom feed, then processes items.
 pub struct FeedParser {
     pub(crate) items: Vec<Entry>,
@@ -98,43 +111,50 @@ impl FeedParser {
         client: &reqwest::Client,
         filter: Option<ParsedFilterConfig>,
         extracter: Option<ExtracterConfig>,
-    ) -> anyhow::Result<Option<Self>> {
-        if let Err(reason) = crate::ssrf::ensure_public_url_str(feed_url) {
-            warn!(url = %feed_url, %reason, "blocked feed URL");
-            return Ok(None);
+        allow_private_network: bool,
+    ) -> anyhow::Result<FeedFetchResult> {
+        if !allow_private_network {
+            if let Err(reason) = crate::ssrf::ensure_public_url_str(feed_url) {
+                warn!(url = %crate::ssrf::redact_url(feed_url), %reason, "blocked feed URL");
+                return Ok(FeedFetchResult::Permanent);
+            }
         }
 
         let resp = match client.get(feed_url).send().await {
             Ok(r) => r,
             Err(e) => {
-                warn!(url = %feed_url, "failed to fetch feed: {e}");
-                return Ok(None);
+                warn!(url = %crate::ssrf::redact_url(feed_url), "failed to fetch feed: {e}");
+                return Ok(FeedFetchResult::Retryable);
             }
         };
 
         let status = resp.status();
         if !status.is_success() {
-            warn!(url = %feed_url, %status, "feed fetch returned non-2xx status");
-            return Ok(None);
+            warn!(url = %crate::ssrf::redact_url(feed_url), %status, "feed fetch returned non-2xx status");
+            return Ok(if is_permanent_feed_status(status) {
+                FeedFetchResult::Permanent
+            } else {
+                FeedFetchResult::Retryable
+            });
         }
 
         let body = match read_body_limited(resp, MAX_FEED_SIZE).await {
             Ok(b) => b,
             Err(LimitedBodyError::TooLarge) => {
-                warn!(url = %feed_url, "feed body exceeds {MAX_FEED_SIZE} bytes, skipping");
-                return Ok(None);
+                warn!(url = %crate::ssrf::redact_url(feed_url), "feed body exceeds {MAX_FEED_SIZE} bytes, skipping");
+                return Ok(FeedFetchResult::Permanent);
             }
             Err(LimitedBodyError::Read(e)) => {
-                warn!(url = %feed_url, "failed to read feed body: {e}");
-                return Ok(None);
+                warn!(url = %crate::ssrf::redact_url(feed_url), "failed to read feed body: {e}");
+                return Ok(FeedFetchResult::Retryable);
             }
         };
 
         let feed = match feed_rs::parser::parse(&body[..]) {
             Ok(f) => f,
             Err(e) => {
-                warn!(url = %feed_url, "failed to parse feed: {e}");
-                return Ok(None);
+                warn!(url = %crate::ssrf::redact_url(feed_url), "failed to parse feed: {e}");
+                return Ok(FeedFetchResult::Retryable);
             }
         };
 
@@ -148,7 +168,7 @@ impl FeedParser {
             None => None,
         };
 
-        Ok(Some(Self {
+        Ok(FeedFetchResult::Fetched(Self {
             items: feed.entries,
             filter,
             extracter: parsed_extracter,
@@ -229,7 +249,7 @@ impl FeedParser {
                     continue;
                 }
                 let magnet = format!("magnet:?xt=urn:btih:{hash}");
-                debug!(?magnet, "found magnet (trick)");
+                debug!(magnet = %crate::ssrf::redact_url(&magnet), "found magnet (trick)");
                 return EntryAction::Ready(TorrentItem {
                     url: magnet,
                     info_hashes: vec![hash],
@@ -355,16 +375,22 @@ const MAX_TORRENT_SIZE: usize = 10 << 20;
 
 /// Download a .torrent file from `url`, compute its info-hash.
 /// Uses the provided `client` for connection reuse.
-pub async fn download_torrent(client: &reqwest::Client, url: &str) -> Option<Vec<String>> {
-    if let Err(reason) = crate::ssrf::ensure_public_url_str(url) {
-        warn!(%url, %reason, "blocked torrent URL");
-        return Some(vec![]);
+pub async fn download_torrent(
+    client: &reqwest::Client,
+    url: &str,
+    allow_private_network: bool,
+) -> Option<Vec<String>> {
+    if !allow_private_network {
+        if let Err(reason) = crate::ssrf::ensure_public_url_str(url) {
+            warn!(url = %crate::ssrf::redact_url(url), %reason, "blocked torrent URL");
+            return Some(vec![]);
+        }
     }
 
     let resp = match client.get(url).send().await {
         Ok(r) => r,
         Err(e) => {
-            warn!(%url, %e, "torrent download network error");
+            warn!(url = %crate::ssrf::redact_url(url), %e, "torrent download network error");
             return None; // transient — caller may retry
         }
     };
@@ -373,29 +399,29 @@ pub async fn download_torrent(client: &reqwest::Client, url: &str) -> Option<Vec
     if !status.is_success() {
         if status.is_client_error() {
             // Permanent failure (403/404) — don't retry
-            warn!(%url, %status, "torrent download HTTP client error (skipping permanently)");
+            warn!(url = %crate::ssrf::redact_url(url), %status, "torrent download HTTP client error (skipping permanently)");
             return Some(vec![]); // empty hashes signals permanent skip
         }
-        warn!(%url, %status, "torrent download returned non-2xx");
+        warn!(url = %crate::ssrf::redact_url(url), %status, "torrent download returned non-2xx");
         return None; // server error — may retry
     }
 
     let bytes = match read_body_limited(resp, MAX_TORRENT_SIZE).await {
         Ok(b) => b,
         Err(LimitedBodyError::TooLarge) => {
-            warn!(%url, "torrent file too large");
+            warn!(url = %crate::ssrf::redact_url(url), "torrent file too large");
             return Some(vec![]);
         }
         Err(LimitedBodyError::Read(e)) => {
-            warn!(%url, %e, "failed to read torrent body");
+            warn!(url = %crate::ssrf::redact_url(url), %e, "failed to read torrent body");
             return None;
         }
     };
     match crate::bencode::extract_infohash(&bytes) {
         Some(hashes) => Some(hashes),
         None => {
-            warn!(%url, "torrent file is malformed, skipping permanently");
-            Some(vec![])
+            warn!(url = %crate::ssrf::redact_url(url), "torrent file is malformed (transient), will retry");
+            None
         }
     }
 }
@@ -564,6 +590,32 @@ mod tests {
             items: Vec::new(),
             filter: Some(filter),
             extracter: None,
+        }
+    }
+
+    #[test]
+    fn classifies_permanent_feed_statuses() {
+        for status in [
+            reqwest::StatusCode::BAD_REQUEST,
+            reqwest::StatusCode::FORBIDDEN,
+            reqwest::StatusCode::NOT_FOUND,
+            reqwest::StatusCode::GONE,
+        ] {
+            assert!(
+                is_permanent_feed_status(status),
+                "{status} should be permanent"
+            );
+        }
+        for status in [
+            reqwest::StatusCode::REQUEST_TIMEOUT,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            reqwest::StatusCode::BAD_GATEWAY,
+        ] {
+            assert!(
+                !is_permanent_feed_status(status),
+                "{status} should be retryable"
+            );
         }
     }
 

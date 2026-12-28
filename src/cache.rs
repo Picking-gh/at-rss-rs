@@ -34,35 +34,42 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// Load or create the cache file at `~/.cache/qat-rss-rs.cache`.
-    /// Falls back to the old JSON format on first migration.
-    pub fn new() -> anyhow::Result<Self> {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .ok()
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("HOME environment variable not set"))?;
-        let cache_dir = Path::new(&home).join(".cache");
-        let file_path = cache_dir.join("qat-rss-rs.cache");
-        let old_at_path = cache_dir.join("at-rss-rs.cache");
-        let old_json_path = cache_dir.join("at-rss-rs.json");
+    /// Load or create the cache file at `~/.cache/qat-rss-rs.cache`
+    /// (or an explicit path). Uses `XDG_CACHE_HOME` when set.
+    /// Falls back to legacy text/JSON cache files on first migration.
+    pub fn new(cache_path: Option<&Path>) -> anyhow::Result<Self> {
+        let (file_path, old_at_path, old_json_paths) = if let Some(path) = cache_path {
+            (path.to_path_buf(), None, Vec::new())
+        } else {
+            let cache_dir = default_cache_dir()?;
+            (
+                cache_dir.join("qat-rss-rs.cache"),
+                Some(cache_dir.join("at-rss-rs.cache")),
+                vec![
+                    cache_dir.join("at-rss-rs.json"),
+                    cache_dir.join("at-rss.json"),
+                ],
+            )
+        };
 
         // Migrate old cache file on first run
-        if !file_path.exists() && old_at_path.exists() {
-            info!("migrating cache from at-rss-rs to qat-rss-rs");
-            if let Err(e) = std::fs::rename(&old_at_path, &file_path) {
-                warn!(%e, "failed to rename old cache file, loading it in place");
+        if let Some(old_at_path) = &old_at_path {
+            if !file_path.exists() && old_at_path.exists() {
+                info!("migrating cache from at-rss-rs to qat-rss-rs");
+                if let Err(e) = std::fs::rename(old_at_path, &file_path) {
+                    warn!(%e, "failed to rename old cache file, loading it in place");
+                }
             }
         }
 
         let (data, migrated) = if file_path.exists() {
             (load_cache_file(&file_path), false)
-        } else if old_at_path.exists() {
-            (load_cache_file(&old_at_path), true)
-        } else if old_json_path.exists() {
+        } else if let Some(old_at_path) = old_at_path.as_ref().filter(|p| p.exists()) {
+            (load_cache_file(old_at_path), true)
+        } else if let Some(old_json_path) = old_json_paths.iter().find(|p| p.exists()) {
             // Migration: load old JSON format
             info!("migrating from JSON cache to text format");
-            let data = load_json_cache(&old_json_path);
+            let data = load_json_cache(old_json_path);
             // Don't delete the old JSON file — user may check it
             (data, true)
         } else {
@@ -176,7 +183,7 @@ impl Cache {
                 let before = fc.items.len();
                 fc.items.retain(|_, hashes| !hashes.is_empty());
                 if fc.items.len() != before {
-                    info!(%url, removed = before - fc.items.len(), "cleaned up empty items from old feed");
+                    info!(url = %crate::ssrf::redact_url(url), removed = before - fc.items.len(), "cleaned up empty items from old feed");
                     fc.timestamp = now_secs();
                     self.dirty_hashes.set(true);
                     self.dirty_disk.set(true);
@@ -389,6 +396,20 @@ fn load_json_cache(path: &Path) -> HashMap<String, FeedCache> {
     }
 }
 
+fn default_cache_dir() -> anyhow::Result<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return Ok(PathBuf::from(xdg));
+        }
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("HOME/XDG_CACHE_HOME environment variable not set"))?;
+    Ok(Path::new(&home).join(".cache"))
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -458,6 +479,34 @@ mod tests {
                 .map(String::as_str),
             Some("oldhash")
         );
+    }
+
+    #[test]
+    fn explicit_cache_path_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "qat-rss-cache-test-{}-{}.cache",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cache = Cache::new(Some(&path)).unwrap();
+        let mut items = HashMap::new();
+        items.insert("g1".to_owned(), vec!["abc".to_owned()]);
+        cache.set("https://example.com/rss", &items, true);
+        cache.flush();
+
+        let reloaded = Cache::new(Some(&path)).unwrap();
+        assert_eq!(
+            reloaded
+                .get("https://example.com/rss")
+                .get("g1")
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some("abc")
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

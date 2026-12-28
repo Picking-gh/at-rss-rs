@@ -40,7 +40,7 @@ src/
 | Module | Responsibility | Key types |
 |--------|---------------|-----------|
 | `main.rs` | Spawn server + file watcher + task runner; run main `select!` loop; coordinate graceful shutdown on Ctrl+C/SIGTERM | `Cli` |
-| `config.rs` | Load/parse/write YAML config; validate feed URLs, extracter regex and filter groups; parse downloader URLs; normalize filter keywords | `Config`, `TaskConfig`, `ParsedTask`, `ParsedFilterConfig`, `IncludeFilter` |
+| `config.rs` | Load/parse/write YAML config; validate feed URLs, extracter regex and filter groups (skip invalid tasks on load, reject invalid API writes); parse downloader URLs; normalize filter keywords | `Config`, `TaskConfig`, `ParsedTask`, `ParsedFilterConfig`, `IncludeFilter` |
 | `task.rs` | Serial task execution: per-interval fetch → cleanup with retries | `ScheduledTask` |
 | `feed.rs` | Fetch RSS/Atom with bounded response size; evaluate each entry (filter, enclosure, magnet, .torrent); download .torrent files | `FeedParser`, `EntryAction` |
 | `cache.rs` | Dedup: tracks GUID→info-hashes per feed; persists escaped text fields; expires stale entries; rebuilds global hash set lazily | `Cache`, `FeedCache` |
@@ -56,8 +56,8 @@ src/
 
 ```
 CLI.parse() → load_config(YAML) → ParsedTask[]
-  ├── reqwest::Client (shared, bounded pool: 2 idle/host, 30s timeout, public-only DNS + redirect policy)
-  ├── Cache::new()  (~/.cache/qat-rss-rs.cache, migrate old text/JSON if present)
+  ├── reqwest::Client (shared, bounded pool: 2 idle/host, 30s timeout, public-only DNS + redirect policy unless --allow-private-network)
+  ├── Cache::new()  (~/.cache/qat-rss-rs.cache or --cache-path, XDG_CACHE_HOME aware, migrate old text/JSON)
   ├── Web server (axum, if --web-listen)
   │     └── API validates config → writes config file → file watcher → reload trigger
   ├── ScheduledTask[] (one per configured task, all due immediately)
@@ -150,7 +150,7 @@ Why not JSON/SQLite?
 - **Human-readable**: grep/awk friendly for debugging
 - **Line-based**: append-safe, trivial to parse
 - **Atomic write**: write `.tmp` → rename (POSIX atomic)
-- **Migration path**: old text/JSON cache formats auto-convert on first load
+- **Migration path**: old text/JSON cache formats auto-convert on first load (cache location is `--cache-path`, `XDG_CACHE_HOME`, or `~/.cache`)
 - **Escaped fields**: backslashes, tabs, newlines and carriage returns in feed URLs/GUIDs are escaped, so arbitrary feed data cannot corrupt the line format
 - **Dedup retention**: cache entries for feeds removed from config are retained so frontend/config edits do not cause duplicate downloads
 
@@ -198,7 +198,7 @@ predictable. All tasks share a single `reqwest::Client`.
 
 ### 7. Credential masking in API
 
-Non-empty downloader credentials (tokens, passwords) are replaced with `"******"` in API responses. On update, if the incoming credential is `"******"` or missing, the existing value is preserved; empty strings and leftover masks are normalized to `None` before writing. Matched by `(type, host, port)` not array index.
+Non-empty downloader credentials (tokens, passwords) are replaced with `"******"` in API responses. On update, if the incoming credential is `"******"` or missing, the existing value is preserved; empty strings and leftover masks are normalized to `None` before writing. Incoming downloaders are matched to existing ones by exact `(type, host, port)` first, then by same array slot/type, then by unique remaining downloader of the same type, so editing host/port/rpcPath does not immediately drop credentials. Task creation uses the same credential normalization as updates.
 
 ### 8. Filter keyword normalization and tri-state include
 
@@ -210,7 +210,7 @@ Filter keywords are pre-split, lowered, and t2s-converted once during `load_conf
 - `IncludeFilter::None` — the single placeholder `include: [""]` → download nothing
 - `IncludeFilter::Groups` — normal include groups
 
-Empty/blank keyword groups in include or exclude are rejected during validation instead of having implicit behavior based on list length.
+Empty/blank keyword groups in include or exclude are rejected during validation instead of having implicit behavior based on list length. Configuration loading logs and skips invalid tasks so one bad task does not stop the daemon; API task writes reject invalid tasks with HTTP 400.
 
 ### 9. Graceful shutdown
 
@@ -238,7 +238,13 @@ The shared HTTP client used for feed and torrent fetching has:
 - a redirect policy that re-validates every redirect target and caps the chain;
 - pre-request URL validation rejecting non-http(s) schemes, localhost names and non-public IP literals.
 
-Downloader RPC clients are separate and may still connect to localhost/LAN downloaders. Feed and torrent URLs must resolve to public addresses by default.
+Downloader RPC clients are separate and may still connect to localhost/LAN downloaders. Feed and torrent URLs must resolve to public addresses by default; pass `--allow-private-network` to explicitly disable this protection for local feed setups.
+
+### 13. Log URL redaction and feed failure classification
+
+Feed/torrent URLs and magnet URIs are redacted before logging: query strings and fragments become `<redacted>`, and magnet links keep only `xt=` hashes, dropping tracker/passkey parameters.
+
+Feed HTTP 4xx responses (except 408/429), oversized feeds and blocked URLs are classified as permanent failures for the current cycle, so the task does not sleep and retry them three times; network errors, 5xx, parse errors and malformed `.torrent` responses remain retryable on the next interval.
 
 ## External Dependencies
 

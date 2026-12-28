@@ -48,7 +48,19 @@ struct Cli {
     #[arg(long, default_value = "")]
     token: String,
 
-    /// Default fetch interval in minutes (overrides per-task config)
+    /// Read API token from a file (takes precedence over --token and QAT_RSS_TOKEN)
+    #[arg(long)]
+    token_file: Option<PathBuf>,
+
+    /// Override cache file path (default: ~/.cache/qat-rss-rs.cache)
+    #[arg(long)]
+    cache_path: Option<PathBuf>,
+
+    /// Allow feed/torrent requests to private/LAN/loopback addresses (unsafe for untrusted feeds)
+    #[arg(long, default_value_t = false)]
+    allow_private_network: bool,
+
+    /// Default fetch interval in minutes when a task does not set its own interval
     #[arg(long, default_value = "0")]
     default_fetch_interval: u64,
 }
@@ -72,31 +84,36 @@ async fn main() -> anyhow::Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("rustls ring provider");
-    let http_client = reqwest::Client::builder()
+    let mut client_builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(2)
-        .pool_idle_timeout(Duration::from_secs(30))
-        .dns_resolver(Arc::new(ssrf::PublicOnlyResolver))
-        .redirect(ssrf::redirect_policy())
-        .build()
-        .expect("reqwest Client");
+        .pool_idle_timeout(Duration::from_secs(30));
+    if cli.allow_private_network {
+        warn!("--allow-private-network enabled: SSRF protections are disabled for feed/torrent requests");
+    } else {
+        client_builder = client_builder
+            .dns_resolver(Arc::new(ssrf::PublicOnlyResolver))
+            .redirect(ssrf::redirect_policy());
+    }
+    let http_client = client_builder.build().expect("reqwest Client");
 
     // ── Initialize cache ────────────────────────────────────────────
-    let cache = Cache::new()?;
+    let cache = Cache::new(cli.cache_path.as_deref())?;
     let cache = Arc::new(Mutex::new(cache));
 
     // ── Reload channel (API writes → file watcher → reload) ─────────
     let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(());
 
     // ── Start web server ────────────────────────────────────────────
+    let api_token = resolve_api_token(&cli)?;
     let web_handle = if let Some(addr) = cli.web_listen {
         let state = api::ApiState {
             config_path: cli.config.clone(),
             config_lock: Arc::new(std::sync::Mutex::new(())),
-            api_token: if cli.token.is_empty() {
+            api_token: if api_token.is_empty() {
                 None
             } else {
-                Some(cli.token.clone())
+                Some(api_token.clone())
             },
         };
 
@@ -126,7 +143,7 @@ async fn main() -> anyhow::Result<()> {
     // ── Build initial task list (all tasks start immediately) ───────
     let mut tasks: Vec<task::ScheduledTask> = parsed_tasks
         .into_iter()
-        .map(task::ScheduledTask::from_parsed)
+        .map(|pt| task::ScheduledTask::from_parsed(pt, cli.allow_private_network))
         .collect();
 
     // ── File watcher ────────────────────────────────────────────────
@@ -174,7 +191,7 @@ async fn main() -> anyhow::Result<()> {
                     Ok(parsed) => {
                         tasks = parsed
                             .into_iter()
-                            .map(task::ScheduledTask::from_parsed)
+                            .map(|pt| task::ScheduledTask::from_parsed(pt, cli.allow_private_network))
                             .collect();
                         info!(count = tasks.len(), "tasks reloaded");
                     }
@@ -203,6 +220,18 @@ async fn main() -> anyhow::Result<()> {
 
     info!("all tasks stopped, exiting");
     Ok(())
+}
+
+fn resolve_api_token(cli: &Cli) -> anyhow::Result<String> {
+    if let Some(path) = &cli.token_file {
+        let token = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read token file {}", path.display()))?;
+        return Ok(token.trim().to_owned());
+    }
+    if !cli.token.is_empty() {
+        return Ok(cli.token.clone());
+    }
+    Ok(std::env::var("QAT_RSS_TOKEN").unwrap_or_default())
 }
 
 /// Wait for Ctrl+C or (on Unix) SIGTERM.

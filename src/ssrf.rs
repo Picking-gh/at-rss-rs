@@ -57,6 +57,43 @@ pub fn redirect_policy() -> redirect::Policy {
     })
 }
 
+/// Redact query strings, fragments and tracker/extra magnet parameters before logging.
+pub fn redact_url(url_str: &str) -> String {
+    let Ok(parsed) = url::Url::parse(url_str) else {
+        return "<invalid-url>".into();
+    };
+    match parsed.scheme() {
+        "http" | "https" => {
+            let host = parsed.host_str().unwrap_or("<unknown-host>");
+            let mut out = format!("{}://{}", parsed.scheme(), host);
+            if let Some(port) = parsed.port() {
+                out.push_str(&format!(":{port}"));
+            }
+            out.push_str(parsed.path());
+            if parsed.query().is_some() {
+                out.push_str("?<redacted>");
+            }
+            if parsed.fragment().is_some() {
+                out.push_str("#<redacted>");
+            }
+            out
+        }
+        "magnet" => {
+            let xt: Vec<String> = parsed
+                .query_pairs()
+                .filter(|(key, _)| key.eq_ignore_ascii_case("xt"))
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect();
+            if xt.is_empty() {
+                "magnet:<redacted>".into()
+            } else {
+                format!("magnet:?{}", xt.join("&"))
+            }
+        }
+        other => format!("{other}:<redacted>"),
+    }
+}
+
 pub fn ensure_public_url_str(url_str: &str) -> Result<(), String> {
     let parsed = url::Url::parse(url_str).map_err(|e| format!("invalid URL: {e}"))?;
     ensure_public_url(&parsed)
@@ -172,6 +209,25 @@ mod tests {
             let ip: IpAddr = addr.parse().unwrap();
             assert!(is_public_ip(ip), "expected {addr} to be allowed");
         }
+    }
+
+    #[test]
+    fn redacts_sensitive_url_parts() {
+        assert_eq!(
+            redact_url("https://example.com/rss/path?token=secret#frag"),
+            "https://example.com/rss/path?<redacted>#<redacted>"
+        );
+        assert_eq!(
+            redact_url("https://user:pass@example.com:8443/a.torrent?k=v"),
+            "https://example.com:8443/a.torrent?<redacted>"
+        );
+        assert_eq!(
+            redact_url(
+                "magnet:?xt=urn:btih:abc&tr=http%3A%2F%2Ftracker%3Fpasskey%3Dsecret&dn=name"
+            ),
+            "magnet:?xt=urn:btih:abc"
+        );
+        assert_eq!(redact_url("not a url"), "<invalid-url>");
     }
 
     #[test]

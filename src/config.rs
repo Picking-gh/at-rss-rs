@@ -1,6 +1,7 @@
 use std::{fmt, path::Path};
 
 use serde::{Deserialize, Serialize};
+use tracing::error;
 
 use crate::zhconv;
 
@@ -202,14 +203,12 @@ pub fn load_config(path: &Path, cli_interval_min: u64) -> anyhow::Result<Vec<Par
 
     let mut tasks = Vec::with_capacity(raw.len());
     for (name, tc) in raw {
-        if tc.downloaders.is_empty() {
-            anyhow::bail!("task {name:?}: must specify at least one downloader");
+        match parse_task(name.clone(), tc, cli_interval_min) {
+            Ok(parsed) => tasks.push(parsed),
+            Err(e) => {
+                error!(task = %name, %e, "skipping invalid task in config");
+            }
         }
-        if tc.feeds.0.is_empty() {
-            anyhow::bail!("task {name:?}: must specify at least one feed");
-        }
-        let parsed = parse_task(name, tc, cli_interval_min)?;
-        tasks.push(parsed);
     }
     Ok(tasks)
 }
@@ -492,6 +491,24 @@ mod tests {
 
         let empty_exclude = with_filter("filter:\n  exclude:\n  - \"\"\n");
         assert!(validate_task_config("bad", &empty_exclude).is_err());
+    }
+
+    #[test]
+    fn load_config_skips_invalid_tasks_but_keeps_valid_ones() {
+        let path = std::env::temp_dir().join(format!(
+            "qat-rss-config-test-{}-{}.conf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let yaml = "good:\n  downloaders:\n  - type: aria2c\n  feeds:\n  - https://example.com/rss.xml\nbad:\n  downloaders:\n  - type: unknown\n  feeds:\n  - https://example.com/bad.xml\n";
+        std::fs::write(&path, yaml).unwrap();
+        let tasks = load_config(&path, 0).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].name, "good");
     }
 
     #[test]

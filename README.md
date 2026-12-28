@@ -41,7 +41,8 @@ npm install && npm run build
 ## Configuration
 
 Same YAML format as the Go version. See `../qat-rss/qat-rss.conf.example` for a
-complete reference.
+complete reference. Invalid tasks are logged and skipped at startup/reload, while
+API writes reject invalid task configs with HTTP 400.
 
 ```yaml
 my_anime:
@@ -107,6 +108,10 @@ using `pattern` (regex with one capture group), then constructs a
 
 # With API auth
 ./qat-rss -c /path/to/qat-rss.conf --web-listen :8080 --token my-secret
+
+# Token from file / environment (preferred over argv)
+./qat-rss -c /path/to/qat-rss.conf --web-listen :8080 --token-file /etc/qat-rss-token
+QAT_RSS_TOKEN=my-secret ./qat-rss -c /path/to/qat-rss.conf --web-listen :8080
 ```
 
 ## CLI
@@ -118,6 +123,9 @@ Usage: qat-rss [OPTIONS]
       --web-listen <ADDR>         Listen address (e.g. ':8080')
       --web-ui-dir <DIR>          Web UI static files [default: webui/dist]
       --token <TOKEN>             API auth token (empty = no auth)
+      --token-file <PATH>         Read API token from file (preferred over --token/QAT_RSS_TOKEN)
+      --cache-path <PATH>         Override cache file path [default: ~/.cache/qat-rss-rs.cache]
+      --allow-private-network     Allow private/LAN/loopback feed and torrent targets
       --default-fetch-interval <N>  Default interval in minutes [default: 0]
   -h, --help
   -V, --version
@@ -144,9 +152,9 @@ cycle without restart.
 
 ## Cache
 
-Processed feed items are tracked in `~/.cache/qat-rss-rs.cache`. Legacy text and
-JSON cache files from the `at-rss-rs` naming are migrated automatically when
-present.
+Processed feed items are tracked in `~/.cache/qat-rss-rs.cache` (overridable
+with `--cache-path`; `XDG_CACHE_HOME` is respected). Legacy text and JSON cache
+files from the `at-rss-rs` naming are migrated automatically when present.
 
 ## Memory usage
 
@@ -156,7 +164,8 @@ connections per host, 30s idle timeout), bounded feed/torrent response sizes
 happens at a time. Memory footprint stabilizes after the initial cache warm-up.
 The shared feed/torrent client blocks private/loopback/link-local targets via
 SSRF protection; downloader RPC clients are separate and can still access LAN
-downloaders.
+downloaders. Use `--allow-private-network` only when explicitly subscribing to
+local/LAN feeds.
 
 ## systemd
 

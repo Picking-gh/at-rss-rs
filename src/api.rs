@@ -13,7 +13,7 @@ use axum::{
     Json, Router,
 };
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, DownloaderConfig};
 
 // ── Shared state ────────────────────────────────────────────────────
 
@@ -65,18 +65,26 @@ struct SpaState {
     ui_dir: PathBuf,
 }
 
+fn should_spa_fallback(clean_path: &str) -> bool {
+    if clean_path.is_empty() || clean_path == "assets" || clean_path.starts_with("assets/") {
+        return false;
+    }
+    let last_segment = clean_path.rsplit('/').next().unwrap_or(clean_path);
+    !last_segment.contains('.')
+}
+
 /// Serve static files from the web UI directory, with SPA fallback to index.html.
 async fn serve_spa(State(spa): State<SpaState>, uri: Uri, _req: Request<Body>) -> Response {
     let path_str = uri.path().trim_start_matches('/');
-    let file_path = if path_str.is_empty() {
+    // Prevent directory traversal
+    let clean = path_str
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != "..")
+        .collect::<Vec<_>>()
+        .join("/");
+    let file_path = if clean.is_empty() {
         spa.ui_dir.join("index.html")
     } else {
-        // Prevent directory traversal
-        let clean = path_str
-            .split('/')
-            .filter(|s| !s.is_empty() && *s != "..")
-            .collect::<Vec<_>>()
-            .join("/");
         spa.ui_dir.join(&clean)
     };
 
@@ -89,7 +97,11 @@ async fn serve_spa(State(spa): State<SpaState>, uri: Uri, _req: Request<Body>) -
             .expect("static content-type header should never fail");
     }
 
-    // SPA fallback: serve index.html for any non-file path
+    if !should_spa_fallback(&clean) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    // SPA fallback: serve index.html only for extension-less page routes
     let index = spa.ui_dir.join("index.html");
     if let Ok(content) = tokio::fs::read(&index).await {
         return Response::builder()
@@ -173,6 +185,103 @@ async fn list_tasks(State(state): State<ApiState>) -> Result<Json<Config>, AppEr
     Ok(Json(safe))
 }
 
+fn is_preserve_credential(s: Option<&str>) -> bool {
+    s.is_none() || s == Some("******")
+}
+
+fn merge_one_downloader(dl: &mut DownloaderConfig, existing: &DownloaderConfig) {
+    if is_preserve_credential(dl.token.as_deref()) {
+        dl.token = existing.token.clone();
+    }
+    if dl.downloader_type.eq_ignore_ascii_case("transmission")
+        || dl.downloader_type.eq_ignore_ascii_case("qbittorrent")
+    {
+        if is_preserve_credential(dl.username.as_deref()) {
+            dl.username = existing.username.clone();
+        }
+        if is_preserve_credential(dl.password.as_deref()) {
+            dl.password = existing.password.clone();
+        }
+    }
+}
+
+fn normalize_downloader_credentials(dl: &mut DownloaderConfig) {
+    if dl.downloader_type.eq_ignore_ascii_case("aria2c") {
+        dl.username = None;
+        dl.password = None;
+    } else {
+        dl.token = None;
+    }
+    for field in [&mut dl.token, &mut dl.username, &mut dl.password] {
+        if field
+            .as_deref()
+            .is_some_and(|s| s.is_empty() || s == "******")
+        {
+            *field = None;
+        }
+    }
+}
+
+/// Match incoming downloaders to existing ones to preserve masked credentials.
+///
+/// 1. Exact `(type, host, port)` matches survive reordering.
+/// 2. Same array position with same type handles editing host/port/rpcPath.
+/// 3. A unique remaining existing downloader of the same type handles
+///    single-downloader endpoint edits.
+fn merge_downloader_credentials(incoming: &mut [DownloaderConfig], existing: &[DownloaderConfig]) {
+    let mut used = vec![false; existing.len()];
+    let mut matched = vec![false; incoming.len()];
+
+    // Pass 1: exact endpoint matches.
+    for (i, dl) in incoming.iter_mut().enumerate() {
+        let found = existing.iter().enumerate().position(|(j, ed)| {
+            !used[j]
+                && ed.downloader_type.eq_ignore_ascii_case(&dl.downloader_type)
+                && ed.host == dl.host
+                && ed.port == dl.port
+        });
+        if let Some(j) = found {
+            used[j] = true;
+            matched[i] = true;
+            merge_one_downloader(dl, &existing[j]);
+        }
+    }
+
+    // Pass 2: same slot + same type.
+    for (i, dl) in incoming.iter_mut().enumerate() {
+        if matched[i] {
+            continue;
+        }
+        if let Some(ed) = existing.get(i) {
+            if !used[i] && ed.downloader_type.eq_ignore_ascii_case(&dl.downloader_type) {
+                used[i] = true;
+                matched[i] = true;
+                merge_one_downloader(dl, ed);
+            }
+        }
+    }
+
+    // Pass 3: unique remaining existing downloader of the same type.
+    for (i, dl) in incoming.iter_mut().enumerate() {
+        if matched[i] {
+            continue;
+        }
+        let candidates: Vec<usize> = existing
+            .iter()
+            .enumerate()
+            .filter(|(j, ed)| {
+                !used[*j] && ed.downloader_type.eq_ignore_ascii_case(&dl.downloader_type)
+            })
+            .map(|(j, _)| j)
+            .collect();
+        if candidates.len() == 1 {
+            let j = candidates[0];
+            used[j] = true;
+            merge_one_downloader(dl, &existing[j]);
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct CreateTaskRequest {
     name: String,
@@ -181,11 +290,14 @@ struct CreateTaskRequest {
 
 async fn create_task(
     State(state): State<ApiState>,
-    Json(req): Json<CreateTaskRequest>,
+    Json(mut req): Json<CreateTaskRequest>,
 ) -> Result<(StatusCode, Json<crate::config::TaskConfig>), AppError> {
     let name = req.name.trim().to_owned();
     if name.is_empty() {
         return Err(AppError::bad_request("Task name cannot be empty"));
+    }
+    for dl in req.config.downloaders.iter_mut() {
+        normalize_downloader_credentials(dl);
     }
     config::validate_task_config(&name, &req.config)
         .map_err(|e| AppError::bad_request(format!("{e:#}")))?;
@@ -234,50 +346,9 @@ async fn update_task(
         .get(&name)
         .ok_or_else(|| AppError::not_found(format!("Task '{name}' not found")))?;
 
-    // Preserve credentials from existing config when incoming values are empty.
-    // Match by (type, host, port) instead of array index to survive reordering.
-    // None or "******" = preserve existing. Empty string = clear credential.
-    fn is_preserve(s: Option<&str>) -> bool {
-        s.is_none() || s == Some("******")
-    }
+    merge_downloader_credentials(&mut incoming.downloaders, &existing.downloaders);
     for dl in incoming.downloaders.iter_mut() {
-        let existing_dl = existing.downloaders.iter().find(|ed| {
-            ed.downloader_type.eq_ignore_ascii_case(&dl.downloader_type)
-                && ed.host == dl.host
-                && ed.port == dl.port
-        });
-        if let Some(existing_dl) = existing_dl {
-            if is_preserve(dl.token.as_deref()) {
-                dl.token = existing_dl.token.clone();
-            }
-            if dl.downloader_type.eq_ignore_ascii_case("transmission")
-                || dl.downloader_type.eq_ignore_ascii_case("qbittorrent")
-            {
-                if is_preserve(dl.username.as_deref()) {
-                    dl.username = existing_dl.username.clone();
-                }
-                if is_preserve(dl.password.as_deref()) {
-                    dl.password = existing_dl.password.clone();
-                }
-            }
-        }
-
-        // Normalize credentials for this downloader type and turn empty strings
-        // or leftover masks into None so they aren't persisted or re-masked.
-        if dl.downloader_type.eq_ignore_ascii_case("aria2c") {
-            dl.username = None;
-            dl.password = None;
-        } else {
-            dl.token = None;
-        }
-        for field in [&mut dl.token, &mut dl.username, &mut dl.password] {
-            if field
-                .as_deref()
-                .is_some_and(|s| s.is_empty() || s == "******")
-            {
-                *field = None;
-            }
-        }
+        normalize_downloader_credentials(dl);
     }
 
     config.insert(name.clone(), incoming.clone());
@@ -344,5 +415,88 @@ impl From<anyhow::Error> for AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         (self.status, self.message).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dl(
+        kind: &str,
+        host: Option<&str>,
+        port: Option<u16>,
+        secret: Option<&str>,
+    ) -> DownloaderConfig {
+        DownloaderConfig {
+            downloader_type: kind.into(),
+            host: host.map(str::to_owned),
+            port,
+            rpc_path: None,
+            use_https: None,
+            token: if kind.eq_ignore_ascii_case("aria2c") {
+                secret.map(str::to_owned)
+            } else {
+                None
+            },
+            username: if kind.eq_ignore_ascii_case("aria2c") {
+                None
+            } else {
+                secret.map(str::to_owned)
+            },
+            password: None,
+            auto_clean_up: None,
+            download_dir: None,
+        }
+    }
+
+    #[test]
+    fn normalizes_empty_and_mask_credentials() {
+        let mut aria = dl("aria2c", None, None, Some("******"));
+        aria.username = Some("ignored".into());
+        aria.password = Some(String::new());
+        normalize_downloader_credentials(&mut aria);
+        assert_eq!(aria.token, None);
+        assert_eq!(aria.username, None);
+        assert_eq!(aria.password, None);
+
+        let mut transmission = dl("transmission", None, None, Some("******"));
+        transmission.username = Some("".into());
+        transmission.password = Some("******".into());
+        normalize_downloader_credentials(&mut transmission);
+        assert_eq!(transmission.token, None);
+        assert_eq!(transmission.username, None);
+        assert_eq!(transmission.password, None);
+    }
+
+    #[test]
+    fn preserves_credentials_when_host_or_port_changes() {
+        let existing = vec![dl("aria2c", Some("old.local"), Some(6800), Some("secret"))];
+        let mut incoming = vec![dl("aria2c", Some("new.local"), Some(6801), None)];
+        merge_downloader_credentials(&mut incoming, &existing);
+        assert_eq!(incoming[0].token.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn preserves_distinct_credentials_for_duplicate_endpoints() {
+        let existing = vec![
+            dl("transmission", Some("nas"), Some(9091), Some("user1")),
+            dl("transmission", Some("nas"), Some(9091), Some("user2")),
+        ];
+        let mut incoming = vec![
+            dl("transmission", Some("nas"), Some(9091), None),
+            dl("transmission", Some("nas"), Some(9091), None),
+        ];
+        merge_downloader_credentials(&mut incoming, &existing);
+        assert_eq!(incoming[0].username.as_deref(), Some("user1"));
+        assert_eq!(incoming[1].username.as_deref(), Some("user2"));
+    }
+
+    #[test]
+    fn spa_fallback_only_for_page_routes() {
+        assert!(should_spa_fallback("tasks/foo"));
+        assert!(!should_spa_fallback("assets/index-old.js"));
+        assert!(!should_spa_fallback("favicon.ico"));
+        assert!(!should_spa_fallback("assets"));
     }
 }

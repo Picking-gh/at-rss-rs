@@ -20,7 +20,7 @@
 
   // Handle Escape key press
   function handleKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
+    if (showModal && event.key === "Escape") {
       closeModal();
     }
   }
