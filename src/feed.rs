@@ -20,15 +20,20 @@ pub struct TorrentItem {
     pub no_hash_key: Option<String>,
 }
 
+/// One actionable candidate found in a feed entry.
+pub enum EntryCandidate {
+    /// Ready to send to a downloader (magnet link, or enclosure URL whose
+    /// infohash was derived from the URL itself).
+    Torrent(TorrentItem),
+    /// A .torrent file URL that must be downloaded to compute its infohash.
+    FetchTorrent(String),
+}
+
 /// Outcome of evaluating a feed entry.
 pub enum EntryAction {
-    /// Items ready to be sent to a downloader (magnet link, or enclosure
-    /// whose infohash was derived from the URL itself). Trick mode can return
-    /// multiple matches from one entry so re-evaluation is idempotent.
-    Ready(Vec<TorrentItem>),
-    /// Item is a .torrent file URL that must be downloaded to compute infohashes.
-    /// The caller should call `download_torrent()` and then check dedup.
-    FetchTorrent { url: String },
+    /// All actionable torrents found in the entry (trick mode and normal
+    /// enclosure mode can both return multiple candidates).
+    Candidates(Vec<EntryCandidate>),
     /// Item was skipped (filters, already processed, or no torrent found).
     /// The Vec carries any info-hashes that were discovered but already known
     /// globally — stored to prevent re-evaluation on subsequent cycles.
@@ -37,8 +42,10 @@ pub enum EntryAction {
 
 /// Outcome of processing one torrent/magnet URL within an entry.
 enum UrlResult {
-    /// Actionable: proceed with Ready or FetchTorrent.
-    Act(EntryAction),
+    /// Actionable torrent whose infohash is already known from the URL.
+    Torrent(TorrentItem),
+    /// A .torrent file URL that needs an async download.
+    FetchTorrent(String),
     /// Info-hashes that are already known globally; should be recorded in
     /// cache but don't require action now.
     Known(Vec<String>),
@@ -127,6 +134,10 @@ impl FeedParser {
         let resp = match client.get(feed_url).send().await {
             Ok(r) => r,
             Err(e) => {
+                if !allow_private_network && crate::ssrf::is_blocked_request_error(&e) {
+                    warn!(url = %crate::ssrf::redact_url(feed_url), "feed request blocked by network policy");
+                    return Ok(FeedFetchResult::Permanent);
+                }
                 let e = e.without_url();
                 warn!(url = %crate::ssrf::redact_url(feed_url), "failed to fetch feed: {e}");
                 return Ok(FeedFetchResult::Retryable);
@@ -182,7 +193,7 @@ impl FeedParser {
     }
 
     /// Evaluate a single entry synchronously (no network I/O).
-    /// Returns `EntryAction::FetchTorrent` for .torrent URLs that need async download.
+    /// Returns `EntryCandidate::FetchTorrent` for .torrent URLs that need async download.
     pub fn evaluate_entry(&self, entry: &Entry, known_hashes: &HashSet<String>) -> EntryAction {
         let title = entry
             .title
@@ -208,12 +219,12 @@ impl FeedParser {
     // ── Filter logic ───────────────────────────────────────────────
 
     fn should_skip(&self, title: &str) -> bool {
-        // t2s + lowercase here; filter keywords are already normalized at config parse time.
-        let title = zhconv::t2s(title).to_lowercase();
         let filter = match &self.filter {
             Some(f) => f,
             None => return false, // no filter → download everything
         };
+        // t2s + lowercase here; filter keywords are already normalized at config parse time.
+        let title = zhconv::t2s(title).to_lowercase();
 
         for kw_group in &filter.exclude {
             if all_keywords_match(&title, kw_group) {
@@ -240,7 +251,7 @@ impl FeedParser {
     ) -> EntryAction {
         let values = get_tag_values(entry, &ext.tag);
         let mut known_hashes_acc: Vec<String> = Vec::new();
-        let mut ready: Vec<TorrentItem> = Vec::new();
+        let mut ready: Vec<EntryCandidate> = Vec::new();
         let mut seen_in_entry: HashSet<String> = HashSet::new();
         for value in values {
             for caps in ext.re.captures_iter(&value) {
@@ -263,15 +274,15 @@ impl FeedParser {
                 }
                 let magnet = format!("magnet:?xt=urn:btih:{hash}");
                 debug!(magnet = %crate::ssrf::redact_url(&magnet), "found magnet (trick)");
-                ready.push(TorrentItem {
+                ready.push(EntryCandidate::Torrent(TorrentItem {
                     url: magnet,
                     info_hashes: vec![hash],
                     no_hash_key: None,
-                });
+                }));
             }
         }
         if !ready.is_empty() {
-            return EntryAction::Ready(ready);
+            return EntryAction::Candidates(ready);
         }
         debug!("extracter did not match, skipping");
         EntryAction::Skip(known_hashes_acc)
@@ -282,6 +293,26 @@ impl FeedParser {
     fn try_extract_enclosure(&self, entry: &Entry, known_hashes: &HashSet<String>) -> EntryAction {
         let mut found_enclosure = false;
         let mut known_hashes_acc: Vec<String> = Vec::new();
+        let mut candidates: Vec<EntryCandidate> = Vec::new();
+        let mut seen_urls: HashSet<String> = HashSet::new();
+
+        let collect_url = |url: &str,
+                           seen_urls: &mut HashSet<String>,
+                           candidates: &mut Vec<EntryCandidate>,
+                           known_hashes_acc: &mut Vec<String>| {
+            if !seen_urls.insert(url.to_owned()) {
+                return;
+            }
+            match self.handle_torrent_url(url, known_hashes) {
+                UrlResult::Torrent(item) => candidates.push(EntryCandidate::Torrent(item)),
+                UrlResult::FetchTorrent(url) => {
+                    candidates.push(EntryCandidate::FetchTorrent(url))
+                }
+                UrlResult::Known(hashes) => known_hashes_acc.extend(hashes),
+                UrlResult::Skip => {}
+            }
+        };
+
         // ── Check <enclosure> elements (feed-rs puts them in entry.media) ─
         for mobj in &entry.media {
             for mc in &mobj.content {
@@ -298,11 +329,7 @@ impl FeedParser {
                         || is_torrent_url(url);
                     if is_torrent {
                         found_enclosure = true;
-                        match self.handle_torrent_url(url, known_hashes) {
-                            UrlResult::Act(action) => return action,
-                            UrlResult::Known(hashes) => known_hashes_acc.extend(hashes),
-                            UrlResult::Skip => {}
-                        }
+                        collect_url(url, &mut seen_urls, &mut candidates, &mut known_hashes_acc);
                     }
                 }
             }
@@ -320,12 +347,16 @@ impl FeedParser {
 
             if is_torrent {
                 found_enclosure = true;
-                match self.handle_torrent_url(&link.href, known_hashes) {
-                    UrlResult::Act(action) => return action,
-                    UrlResult::Known(hashes) => known_hashes_acc.extend(hashes),
-                    UrlResult::Skip => {}
-                }
+                collect_url(
+                    &link.href,
+                    &mut seen_urls,
+                    &mut candidates,
+                    &mut known_hashes_acc,
+                );
             }
+        }
+        if !candidates.is_empty() {
+            return EntryAction::Candidates(candidates);
         }
         if found_enclosure {
             debug!("torrent enclosure found but hash already known, skipping");
@@ -342,22 +373,22 @@ impl FeedParser {
             if hashes.is_empty() {
                 let no_hash_key = magnet_identity_key(url);
                 debug!(?no_hash_key, "found magnet (no infohash)");
-                return UrlResult::Act(EntryAction::Ready(vec![TorrentItem {
+                return UrlResult::Torrent(TorrentItem {
                     url: url.to_owned(),
                     info_hashes: vec![],
                     no_hash_key: Some(no_hash_key),
-                }]));
+                });
             }
             let all_known = hashes.iter().all(|h| known_hashes.contains(h));
             if all_known {
                 return UrlResult::Known(hashes);
             }
             debug!(?hashes, "found magnet");
-            return UrlResult::Act(EntryAction::Ready(vec![TorrentItem {
+            return UrlResult::Torrent(TorrentItem {
                 url: url.to_owned(),
                 info_hashes: hashes,
                 no_hash_key: None,
-            }]));
+            });
         }
 
         if url.starts_with("http://") || url.starts_with("https://") {
@@ -368,16 +399,14 @@ impl FeedParser {
                 }
                 let magnet = format!("magnet:?xt=urn:btih:{hash}");
                 debug!(?hash, "constructed magnet from URL hash");
-                return UrlResult::Act(EntryAction::Ready(vec![TorrentItem {
+                return UrlResult::Torrent(TorrentItem {
                     url: magnet,
                     info_hashes: vec![hash],
                     no_hash_key: None,
-                }]));
+                });
             }
             // Otherwise download as .torrent file (may redirect, may be raw bencode)
-            return UrlResult::Act(EntryAction::FetchTorrent {
-                url: url.to_owned(),
-            });
+            return UrlResult::FetchTorrent(url.to_owned());
         }
 
         UrlResult::Skip
@@ -406,6 +435,10 @@ pub async fn download_torrent(
     let resp = match client.get(url).send().await {
         Ok(r) => r,
         Err(e) => {
+            if !allow_private_network && crate::ssrf::is_blocked_request_error(&e) {
+                warn!(url = %crate::ssrf::redact_url(url), "torrent request blocked by network policy");
+                return Some(vec![]); // permanent skip
+            }
             let e = e.without_url();
             warn!(url = %crate::ssrf::redact_url(url), %e, "torrent download network error");
             return None; // transient — caller may retry
@@ -684,16 +717,50 @@ mod tests {
                 }),
             };
             match parser.evaluate_entry(entry, &HashSet::new()) {
-                EntryAction::Ready(items) => {
-                    let hashes: Vec<&str> =
-                        items.iter().map(|i| i.info_hashes[0].as_str()).collect();
+                EntryAction::Candidates(items) => {
+                    let hashes: Vec<&str> = items
+                        .iter()
+                        .map(|c| match c {
+                            EntryCandidate::Torrent(item) => item.info_hashes[0].as_str(),
+                            EntryCandidate::FetchTorrent(_) => panic!("unexpected torrent fetch"),
+                        })
+                        .collect();
                     assert_eq!(hashes, vec![h1, h2], "pattern {pattern}");
                 }
                 other => panic!(
-                    "expected Ready for pattern {pattern}, got {:?}",
+                    "expected Candidates for pattern {pattern}, got {:?}",
                     std::mem::discriminant(&other)
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn enclosure_mode_returns_all_torrent_links() {
+        let h1 = "0123456789abcdef0123456789abcdef01234567";
+        let h2 = "89abcdef0123456789abcdef0123456789abcdef";
+        let xml = format!(
+            r#"<rss version="2.0"><channel><title>t</title><item><title>e</title><guid>g</guid><link>magnet:?xt=urn:btih:{h1}</link><link>magnet:?xt=urn:btih:{h2}</link></item></channel></rss>"#
+        );
+        let feed = feed_rs::parser::parse(xml.as_bytes()).unwrap();
+        let entry = &feed.entries[0];
+        let parser = FeedParser {
+            items: vec![],
+            filter: None,
+            extracter: None,
+        };
+        match parser.evaluate_entry(entry, &HashSet::new()) {
+            EntryAction::Candidates(items) => {
+                let hashes: Vec<&str> = items
+                    .iter()
+                    .map(|c| match c {
+                        EntryCandidate::Torrent(item) => item.info_hashes[0].as_str(),
+                        EntryCandidate::FetchTorrent(_) => panic!("unexpected torrent fetch"),
+                    })
+                    .collect();
+                assert_eq!(hashes, vec![h1, h2]);
+            }
+            _ => panic!("expected candidates"),
         }
     }
 

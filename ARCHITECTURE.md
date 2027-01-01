@@ -40,9 +40,9 @@ src/
 | Module | Responsibility | Key types |
 |--------|---------------|-----------|
 | `main.rs` | Spawn server + file watcher + task runner; run main `select!` loop; coordinate graceful shutdown on Ctrl+C/SIGTERM | `Cli` |
-| `config.rs` | Load/parse/write YAML config; validate feed URLs, extracter regex and filter groups (skip invalid tasks on load, reject invalid API writes); parse downloader URLs; normalize filter keywords | `Config`, `TaskConfig`, `ParsedTask`, `ParsedFilterConfig`, `IncludeFilter` |
+| `config.rs` | Load/parse/write YAML config; validate feed URLs, extracter regex and filter groups (skip invalid tasks on load, reject invalid API writes, preserve unparseable tasks on write); parse downloader URLs; normalize filter keywords | `Config`, `RawConfig`, `TaskConfig`, `ParsedTask`, `ParsedFilterConfig`, `IncludeFilter` |
 | `task.rs` | Serial task execution: per-interval fetch → cleanup with retries | `ScheduledTask` |
-| `feed.rs` | Fetch RSS/Atom with bounded response size; evaluate each entry (filter, enclosure, magnet, .torrent); download .torrent files | `FeedParser`, `EntryAction` |
+| `feed.rs` | Fetch RSS/Atom with bounded response size; evaluate each entry (filter, all enclosure/link candidates, magnet, .torrent, URL query infohash); download .torrent files | `FeedParser`, `EntryAction`, `EntryCandidate` |
 | `cache.rs` | Dedup: tracks per-GUID status/items per feed plus global seen infohash and no-btih magnet key sets; migrates v2/JSON; expires stale non-added markers; rebuilds hash snapshots lazily | `Cache`, `FeedCache`, `CacheItem`, `CacheStatus` |
 | `ssrf.rs` | Protect untrusted feed/torrent downloads: public-only DNS resolver, URL pre-check, redirect target validation | `PublicOnlyResolver` |
 | `downloader.rs` | RPC clients for aria2c (JSON-RPC), Transmission (session-id renewal, auth), and qBittorrent (cookie-based SID auth) | `DownloaderClient` |
@@ -164,7 +164,7 @@ Why not JSON/SQLite?
 - **Migration path**: old text/JSON cache formats auto-convert on first load (cache location is `--cache-path`, `XDG_CACHE_HOME`, or `~/.cache`)
 - **Escaped fields**: backslashes, tabs, newlines and carriage returns in feed URLs/GUIDs are escaped, so arbitrary feed data cannot corrupt the line format
 - **Dedup retention**: feed items and global seen sets are retained for feeds removed from config so frontend/config edits do not cause duplicate downloads
-- **Status semantics**: skipped/permanent markers expire after 30 days for unchanged feeds; successfully added items and seen hashes are retained
+- **Status semantics**: normal polls trust all cached states including `skipped` (so an entry filtered out by unchanged config is not re-evaluated); restarts and hot reloads reset `first_fetch` and re-evaluate cached entries once (allowing filter changes to re-include previously skipped entries). `added` and `skipped` markers are retained; `permanent` markers expire 30 days after they were last written; seen hashes are retained
 
 ### 4. Cache access: per-feed reads with short lock holds
 
@@ -185,11 +185,12 @@ provides interior mutability for `&self` methods without adding a nested Mutex.
 
 ### 5. Two-phase entry processing
 
-Step 1 (synchronous): evaluate entry → returns `EntryAction`.  
-Step 2 (async): for `FetchTorrent`, download the .torrent file. Downloads are processed serially per feed after entry evaluation.
+Step 1 (synchronous): evaluate entry → returns all `EntryCandidate`s found in the entry (all matching trick-mode hashes, all enclosure/link magnets and `.torrent` URLs).  
+Step 2 (async): download any `.torrent` candidate files. Downloads are processed serially per feed after entry evaluation.
 
 Benefits:
 - Entries evaluated without holding lock or consuming connections
+- All torrent links in one entry are processed in the same cycle instead of only the first
 - In-cycle hash updates are applied after each successful add, so feed B sees feed A's results
 
 ### 5b. Ambiguous downloader failures
@@ -266,7 +267,7 @@ Downloader RPC clients are separate and may still connect to localhost/LAN downl
 
 Feed/torrent URLs and magnet URIs are redacted before logging: query strings and fragments become `<redacted>`, and magnet links keep only `xt=` hashes, dropping tracker/passkey parameters. Redirect targets and `reqwest` errors are logged without raw URLs (`without_url`/`redact_url`).
 
-Feed and `.torrent` HTTP 4xx responses (except 408/429), oversized bodies and blocked URLs are classified as permanent failures for the current cycle, so the task does not sleep and retry them three times; network errors, 5xx, 408/429, parse errors and malformed `.torrent` responses remain retryable on the next interval.
+Feed and `.torrent` HTTP 4xx responses (except 408/429), oversized bodies, SSRF-blocked targets (including DNS-resolver and redirect rejections) are classified as permanent failures for the current cycle, so the task does not sleep and retry them three times; network errors, 5xx, 408/429, parse errors and malformed `.torrent` responses remain retryable on the next interval. A task with multiple feeds retries if any feed failed retryably, even when other feeds succeeded.
 
 Cache entries whose GUID scrolls out of the current feed snapshot are retained (not pruned per fetch), so temporarily empty/truncated feeds or rolling-window feeds do not cause duplicate downloads when old entries reappear. Empty skip markers are still expired after 30 days for feeds that have not changed.
 

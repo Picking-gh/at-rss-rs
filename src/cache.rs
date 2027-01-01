@@ -18,7 +18,9 @@ const LEGACY_NO_HASH_MARKER: &str = "!added-no-infohash";
 pub enum CacheStatus {
     /// Successfully sent to a downloader (or its hashes/identity are already known).
     Added,
-    /// Filtered out or no torrent link found; eligible for re-evaluation on load/reload.
+    /// Filtered out or no torrent link found; skipped on normal polls and
+    /// re-evaluated only after a restart or config reload (or if the marker is
+    /// ever explicitly removed).
     Skipped,
     /// Permanent fetch failure for the current feed entry (e.g. HTTP 4xx/oversized).
     Permanent,
@@ -43,7 +45,7 @@ impl CacheStatus {
 }
 
 /// One cached feed entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CacheItem {
     pub status: CacheStatus,
     /// Info-hashes associated with this GUID (informational; global dedup uses
@@ -51,7 +53,20 @@ pub struct CacheItem {
     pub hashes: Vec<String>,
     /// Canonical magnet identity key for entries without a parseable btih.
     pub no_hash_key: Option<String>,
+    /// Last time this entry's marker was written/changed (unix seconds).
+    /// Used to expire skipped/permanent markers even on active feeds.
+    pub timestamp: u64,
 }
+
+impl PartialEq for CacheItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.status == other.status
+            && self.hashes == other.hashes
+            && self.no_hash_key == other.no_hash_key
+    }
+}
+
+impl Eq for CacheItem {}
 
 impl CacheItem {
     pub fn added(hashes: Vec<String>, no_hash_key: Option<String>) -> Self {
@@ -59,6 +74,7 @@ impl CacheItem {
             status: CacheStatus::Added,
             hashes,
             no_hash_key,
+            timestamp: 0,
         }
     }
 
@@ -67,6 +83,7 @@ impl CacheItem {
             status: CacheStatus::Skipped,
             hashes: Vec::new(),
             no_hash_key: None,
+            timestamp: 0,
         }
     }
 
@@ -75,6 +92,7 @@ impl CacheItem {
             status: CacheStatus::Permanent,
             hashes: Vec::new(),
             no_hash_key: None,
+            timestamp: 0,
         }
     }
 
@@ -215,7 +233,9 @@ impl Cache {
                 if !should_update {
                     continue;
                 }
-                entry.items.insert(guid.clone(), item.clone());
+                let mut stored = item.clone();
+                stored.timestamp = now_secs();
+                entry.items.insert(guid.clone(), stored);
                 feed_changed = true;
 
                 if item.status == CacheStatus::Added {
@@ -307,21 +327,31 @@ impl Cache {
     pub fn flush(&mut self) {
         let cutoff = now_secs().saturating_sub(30 * 24 * 3600);
 
-        // ── Cleanup: drop skipped/permanent markers from feeds older than 30 days ──
+        // ── Cleanup: drop permanent-failure markers older than 30 days ──
+        // Added and Skipped markers are retained: Skipped markers must keep
+        // filtering unchanged entries out of re-evaluation, while Permanent
+        // markers can recover after 30 days without waiting for a reload.
         let mut feeds_to_remove = Vec::new();
+        let mut removed_any = false;
         for (url, fc) in self.data.iter_mut() {
-            if fc.timestamp < cutoff {
-                let before = fc.items.len();
-                fc.items.retain(|_, item| item.status == CacheStatus::Added);
-                if fc.items.len() != before {
-                    info!(url = %crate::ssrf::redact_url(url), removed = before - fc.items.len(), "cleaned up stale non-added items from old feed");
-                    fc.timestamp = now_secs();
-                    self.dirty_disk.set(true);
-                }
+            let before = fc.items.len();
+            fc.items.retain(|_, item| {
+                item.status != CacheStatus::Permanent || item.timestamp >= cutoff
+            });
+            if fc.items.len() != before {
+                info!(
+                    url = %crate::ssrf::redact_url(url),
+                    removed = before - fc.items.len(),
+                    "cleaned up stale permanent-failure items"
+                );
+                removed_any = true;
             }
             if fc.items.is_empty() {
                 feeds_to_remove.push(url.clone());
             }
+        }
+        if removed_any {
+            self.dirty_disk.set(true);
         }
 
         for url in &feeds_to_remove {
@@ -472,6 +502,11 @@ fn load_cache_file(path: &Path) -> LoadedCache {
 
     if errors > 0 {
         warn!(errors, path = %path.display(), "skipped malformed cache lines");
+        let backup = path.with_extension("corrupt");
+        match std::fs::copy(path, &backup) {
+            Ok(_) => warn!(path = %backup.display(), "backed up malformed cache file"),
+            Err(e) => warn!(%e, "failed to back up malformed cache file"),
+        }
     }
     info!(
         entries = loaded.data.values().map(|fc| fc.items.len()).sum::<usize>(),
@@ -521,11 +556,17 @@ fn parse_v3_line(line: &str, loaded: &mut LoadedCache) -> bool {
         Some(unescape_field(key_raw))
     };
     let timestamp: u64 = fields.next().unwrap_or("0").parse().unwrap_or(0);
+    let timestamp = if timestamp == 0 {
+        now_secs()
+    } else {
+        timestamp
+    };
 
     let item = CacheItem {
         status,
         hashes,
         no_hash_key,
+        timestamp,
     };
     let entry = loaded.data.entry(feed_url).or_default();
     entry.items.insert(guid, item);
@@ -562,10 +603,15 @@ fn parse_v2_line(line: &str, loaded: &mut LoadedCache) -> bool {
             hashes.push(hash.to_owned());
         }
     }
-    let item = if !hashes.is_empty() || no_hash_key.is_some() {
+    let mut item = if !hashes.is_empty() || no_hash_key.is_some() {
         CacheItem::added(hashes, no_hash_key)
     } else {
         CacheItem::skipped()
+    };
+    item.timestamp = if timestamp == 0 {
+        now_secs()
+    } else {
+        timestamp
     };
 
     let entry = loaded.data.entry(feed_url).or_default();
@@ -618,7 +664,11 @@ fn save_cache_file(
                     .as_deref()
                     .map(escape_field)
                     .unwrap_or_default(),
-                fc.timestamp,
+                if item.timestamp == 0 {
+                    fc.timestamp
+                } else {
+                    item.timestamp
+                },
             )?;
         }
     }
@@ -636,6 +686,7 @@ fn save_cache_file(
     }
 
     file.flush()?;
+    file.sync_all()?;
     drop(file);
 
     #[cfg(unix)]
@@ -648,6 +699,17 @@ fn save_cache_file(
         let _ = std::fs::remove_file(&tmp);
         anyhow::anyhow!("failed to rename cache file: {e}")
     })?;
+
+    #[cfg(unix)]
+    {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(dir_file) = std::fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
 
     Ok(())
 }
@@ -677,12 +739,17 @@ fn load_json_cache(path: &Path) -> LoadedCache {
         ..LoadedCache::default()
     };
     for (feed_url, legacy) in parsed {
+        let legacy_timestamp = if legacy.timestamp == 0 {
+            now_secs()
+        } else {
+            legacy.timestamp
+        };
         let entry = loaded
             .data
             .entry(feed_url.clone())
             .or_insert_with(|| FeedCache {
                 items: HashMap::new(),
-                timestamp: legacy.timestamp,
+                timestamp: legacy_timestamp,
             });
         for (guid, raw_hashes) in legacy.items {
             let mut hashes = Vec::new();
@@ -694,11 +761,12 @@ fn load_json_cache(path: &Path) -> LoadedCache {
                     hashes.push(hash);
                 }
             }
-            let item = if !hashes.is_empty() || no_hash_key.is_some() {
+            let mut item = if !hashes.is_empty() || no_hash_key.is_some() {
                 CacheItem::added(hashes, no_hash_key)
             } else {
                 CacheItem::skipped()
             };
+            item.timestamp = legacy_timestamp;
             entry.items.insert(guid, item);
         }
     }
@@ -866,6 +934,38 @@ mod tests {
         cache.apply_items("feed", &skipped);
         assert!(cache.get("feed").contains_key("g1"));
         assert!(cache.dirty_disk.get());
+    }
+
+    #[test]
+    fn skipped_markers_are_retained_but_permanent_markers_expire() {
+        let path = temp_path("expire");
+        let mut cache = Cache::new(Some(&path)).unwrap();
+        let mut old_items = HashMap::new();
+        old_items.insert("old_skip".to_owned(), CacheItem::skipped());
+        old_items.insert("old_perm".to_owned(), CacheItem::permanent());
+        cache.apply_items("feed", &old_items);
+        cache
+            .data
+            .get_mut("feed")
+            .unwrap()
+            .items
+            .get_mut("old_skip")
+            .unwrap()
+            .timestamp = 1;
+        cache
+            .data
+            .get_mut("feed")
+            .unwrap()
+            .items
+            .get_mut("old_perm")
+            .unwrap()
+            .timestamp = 1;
+
+        cache.flush();
+        let items = cache.get("feed");
+        assert!(items.contains_key("old_skip"));
+        assert!(!items.contains_key("old_perm"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

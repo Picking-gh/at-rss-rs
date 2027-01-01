@@ -7,7 +7,7 @@ use crate::{
     cache::{Cache, CacheItem, CacheStatus},
     config::ParsedTask,
     downloader::DownloaderClient,
-    feed::{self, EntryAction, FeedFetchResult, FeedParser, TorrentItem},
+    feed::{self, EntryAction, EntryCandidate, FeedFetchResult, FeedParser, TorrentItem},
 };
 
 /// A task that runs serially on a fixed interval.
@@ -127,7 +127,7 @@ async fn do_fetch(
     let mut known_no_hash = (*cached_no_hash_keys).clone();
 
     let mut feeds_processed = 0usize;
-    let mut last_feed_err: Option<anyhow::Error> = None;
+    let mut retryable_feed_err: Option<anyhow::Error> = None;
     let mut permanent_feed_err: Option<anyhow::Error> = None;
 
     // ── Phase 2: process each feed serially ─────────────────────────
@@ -152,7 +152,7 @@ async fn do_fetch(
             Ok(FeedFetchResult::Fetched(p)) => p,
             Ok(FeedFetchResult::Retryable) => {
                 let redacted = crate::ssrf::redact_url(feed_url);
-                last_feed_err = Some(anyhow::anyhow!("failed to fetch feed: {redacted}"));
+                retryable_feed_err = Some(anyhow::anyhow!("failed to fetch feed: {redacted}"));
                 warn!(url = %redacted, "skipping feed");
                 continue;
             }
@@ -173,104 +173,139 @@ async fn do_fetch(
         let mut torrents_to_add: Vec<(String, TorrentItem)> = Vec::new();
         let mut retry_guids: Vec<String> = Vec::new();
 
-        for entry in &parser.items {
+        'entries: for entry in &parser.items {
             let guid = entry.id.clone();
 
             if ignore_processed {
                 if let Some(cached) = processed.get(&guid) {
+                    // Normal poll with unchanged config: trust cached state
+                    // (including Skipped) instead of re-evaluating it. A restart
+                    // or hot reload resets first_fetch, so cached entries are
+                    // re-evaluated once after any config/filter change.
                     new_items.insert(guid.clone(), cached.clone());
                     continue;
                 }
             }
 
             match parser.evaluate_entry(entry, &known_hashes) {
-                EntryAction::Ready(items) => {
-                    for item in items {
-                        if item.info_hashes.is_empty() {
-                            if let Some(existing) = processed
+                EntryAction::Candidates(candidates) => {
+                    // Single .torrent entries can reuse hashes from an earlier
+                    // successful add to avoid re-downloading the same .torrent
+                    // during reload passes.
+                    if candidates.len() == 1 {
+                        if let EntryCandidate::FetchTorrent(url) = &candidates[0] {
+                            let cached_hashes = processed
                                 .get(&guid)
                                 .filter(|cached| {
-                                    cached.status == CacheStatus::Added
-                                        && cached.no_hash_key.is_some()
+                                    cached.status == CacheStatus::Added && !cached.hashes.is_empty()
                                 })
-                                .cloned()
-                            {
-                                debug!(%guid, "magnet without infohash already added, skipping");
-                                new_items.insert(guid.clone(), existing);
-                                continue;
-                            }
-                            if item
-                                .no_hash_key
-                                .as_ref()
-                                .is_some_and(|key| known_no_hash.contains(key))
-                            {
-                                debug!(%guid, "magnet without infohash already known globally, skipping");
-                                merge_added_item(
-                                    &mut new_items,
-                                    guid.clone(),
-                                    vec![],
-                                    item.no_hash_key.clone(),
-                                );
-                                continue;
+                                .map(|cached| cached.hashes.clone());
+                            if let Some(ref hashes) = cached_hashes {
+                                let all_known = hashes.iter().all(|h| known_hashes.contains(h));
+                                if all_known {
+                                    debug!(url = %crate::ssrf::redact_url(url), ?hashes, "torrent hash already known from cache, skipping");
+                                    merge_added_item(
+                                        &mut new_items,
+                                        guid.clone(),
+                                        hashes.clone(),
+                                        None,
+                                    );
+                                } else {
+                                    info!(url = %crate::ssrf::redact_url(url), ?hashes, "using cached torrent hash");
+                                    torrents_to_add.push((
+                                        guid.clone(),
+                                        TorrentItem {
+                                            url: url.clone(),
+                                            info_hashes: hashes.clone(),
+                                            no_hash_key: None,
+                                        },
+                                    ));
+                                }
+                                continue 'entries;
                             }
                         }
-                        torrents_to_add.push((guid.clone(), item));
                     }
-                }
-                EntryAction::FetchTorrent { url } => {
-                    // Reuse hashes from an earlier successful add for this GUID
-                    // to avoid downloading the same .torrent during reload passes.
-                    let cached_hashes = processed
-                        .get(&guid)
-                        .filter(|cached| {
-                            cached.status == CacheStatus::Added && !cached.hashes.is_empty()
-                        })
-                        .map(|cached| cached.hashes.clone());
-                    if let Some(ref hashes) = cached_hashes {
-                        let all_known = hashes.iter().all(|h| known_hashes.contains(h));
-                        if all_known {
-                            debug!(url = %crate::ssrf::redact_url(&url), ?hashes, "torrent hash already known from cache, skipping");
-                            merge_added_item(&mut new_items, guid, hashes.clone(), None);
-                            continue;
-                        }
-                        info!(url = %crate::ssrf::redact_url(&url), ?hashes, "using cached torrent hash");
-                        torrents_to_add.push((
-                            guid,
-                            TorrentItem {
-                                url: url.clone(),
-                                info_hashes: hashes.clone(),
-                                no_hash_key: None,
-                            },
-                        ));
-                        continue;
-                    }
-                    match feed::download_torrent(http_client, &url, task.allow_private_network)
-                        .await
-                    {
-                        Some(hashes) if hashes.is_empty() => {
-                            new_items.insert(guid, CacheItem::permanent());
-                        }
-                        Some(hashes) => {
-                            let all_known = hashes.iter().all(|h| known_hashes.contains(h));
-                            if all_known {
-                                debug!(url = %crate::ssrf::redact_url(&url), ?hashes, "torrent hash already known, skipping");
-                                merge_added_item(&mut new_items, guid, hashes, None);
-                            } else {
-                                debug!(url = %crate::ssrf::redact_url(&url), ?hashes, "found torrent");
-                                torrents_to_add.push((
-                                    guid,
-                                    TorrentItem {
-                                        url: url.clone(),
-                                        info_hashes: hashes,
-                                        no_hash_key: None,
-                                    },
-                                ));
+
+                    let mut permanent_candidate = false;
+                    let mut transient_failure = false;
+                    for candidate in candidates {
+                        match candidate {
+                            EntryCandidate::Torrent(item) => {
+                                if item.info_hashes.is_empty() {
+                                    if let Some(existing) = processed
+                                        .get(&guid)
+                                        .filter(|cached| {
+                                            cached.status == CacheStatus::Added
+                                                && cached.no_hash_key.is_some()
+                                        })
+                                        .cloned()
+                                    {
+                                        debug!(%guid, "magnet without infohash already added, skipping");
+                                        new_items.insert(guid.clone(), existing);
+                                        continue;
+                                    }
+                                    if item
+                                        .no_hash_key
+                                        .as_ref()
+                                        .is_some_and(|key| known_no_hash.contains(key))
+                                    {
+                                        debug!(%guid, "magnet without infohash already known globally, skipping");
+                                        merge_added_item(
+                                            &mut new_items,
+                                            guid.clone(),
+                                            vec![],
+                                            item.no_hash_key.clone(),
+                                        );
+                                        continue;
+                                    }
+                                }
+                                torrents_to_add.push((guid.clone(), item));
+                            }
+                            EntryCandidate::FetchTorrent(url) => {
+                                match feed::download_torrent(
+                                    http_client,
+                                    &url,
+                                    task.allow_private_network,
+                                )
+                                .await
+                                {
+                                    Some(hashes) if hashes.is_empty() => {
+                                        permanent_candidate = true;
+                                    }
+                                    Some(hashes) => {
+                                        let all_known =
+                                            hashes.iter().all(|h| known_hashes.contains(h));
+                                        if all_known {
+                                            debug!(url = %crate::ssrf::redact_url(&url), ?hashes, "torrent hash already known, skipping");
+                                            merge_added_item(
+                                                &mut new_items,
+                                                guid.clone(),
+                                                hashes,
+                                                None,
+                                            );
+                                        } else {
+                                            debug!(url = %crate::ssrf::redact_url(&url), ?hashes, "found torrent");
+                                            torrents_to_add.push((
+                                                guid.clone(),
+                                                TorrentItem {
+                                                    url,
+                                                    info_hashes: hashes,
+                                                    no_hash_key: None,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                    None => {
+                                        warn!(url = %crate::ssrf::redact_url(&url), "torrent download failed (transient), will retry");
+                                        retry_guids.push(guid.clone());
+                                        transient_failure = true;
+                                    }
+                                }
                             }
                         }
-                        None => {
-                            warn!(url = %crate::ssrf::redact_url(&url), "torrent download failed (transient), will retry");
-                            retry_guids.push(guid);
-                        }
+                    }
+                    if permanent_candidate && !transient_failure && !new_items.contains_key(&guid) {
+                        new_items.insert(guid, CacheItem::permanent());
                     }
                 }
                 EntryAction::Skip(hashes) => {
@@ -358,12 +393,19 @@ async fn do_fetch(
         info!(url = %crate::ssrf::redact_url(feed_url), total = parser.items.len(), added = added_count, cached = new_items.len(), "feed processed");
     }
 
+    // Any retryable feed failure triggers a retry for the task, even if
+    // other feeds in the same task succeeded. Successful feeds are already
+    // cached/flushed, so re-fetching them won't re-add already processed items.
+    if let Some(err) = retryable_feed_err {
+        return Err(FetchFailure::Retryable(err));
+    }
     if feeds_processed == 0 && !task.feeds.is_empty() {
         if let Some(err) = permanent_feed_err {
             return Err(FetchFailure::Permanent(err));
         }
-        let err = last_feed_err.unwrap_or_else(|| anyhow::anyhow!("all feeds failed to fetch"));
-        return Err(FetchFailure::Retryable(err));
+        return Err(FetchFailure::Retryable(anyhow::anyhow!(
+            "all feeds failed to fetch"
+        )));
     }
     Ok(())
 }
@@ -479,7 +521,15 @@ mod tests {
         )
     }
 
+    fn ensure_crypto_provider() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+    }
+
     fn build_task(feed_url: &str, aria_url: &str, first_fetch: bool) -> ScheduledTask {
+        ensure_crypto_provider();
         let dl = ParsedDownloader {
             rpc_type: "aria2c".into(),
             rpc_url: aria_url.into(),
@@ -518,7 +568,7 @@ mod tests {
     }
 
     fn http_client() -> reqwest::Client {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        ensure_crypto_provider();
         reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
@@ -575,6 +625,32 @@ mod tests {
         assert_eq!(item.status, CacheStatus::Added);
         assert_eq!(item.hashes, vec![HASH]);
         assert_eq!(add_calls.load(Ordering::SeqCst), 2);
+
+        feed_handle.abort();
+        aria_handle.abort();
+        let _ = std::fs::remove_file(&cache_path);
+    }
+
+    #[tokio::test]
+    async fn skipped_entry_is_skipped_on_normal_poll() {
+        let (feed_url, feed_handle) = spawn_feed(feed_xml("Show 1080p")).await;
+        let (aria_url, add_calls, aria_handle) = spawn_aria2(false).await;
+        let cache_path = temp_cache_path();
+        let cache = Arc::new(Mutex::new(Cache::new(Some(&cache_path)).unwrap()));
+        {
+            let mut c = cache.lock().await;
+            let mut items = HashMap::new();
+            items.insert("g1".to_owned(), CacheItem::skipped());
+            c.apply_items(&feed_url, &items);
+        }
+
+        let mut task = build_task(&feed_url, &aria_url, false);
+        task.execute(&cache, &http_client()).await;
+
+        let item = cache.lock().await.get(&feed_url).remove("g1").unwrap();
+        assert_eq!(item.status, CacheStatus::Skipped);
+        assert!(item.hashes.is_empty());
+        assert_eq!(add_calls.load(Ordering::SeqCst), 0);
 
         feed_handle.abort();
         aria_handle.abort();

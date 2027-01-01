@@ -236,9 +236,16 @@ fn normalize_downloader_credentials(dl: &mut DownloaderConfig) {
     }
 }
 
+fn downloader_endpoint_key(dl: &DownloaderConfig) -> Option<(String, String)> {
+    config::parse_downloader(dl)
+        .ok()
+        .map(|parsed| (parsed.rpc_type, parsed.rpc_url))
+}
+
 /// Match incoming downloaders to existing ones to preserve masked credentials.
 ///
-/// 1. Exact `(type, host, port)` matches survive reordering.
+/// 1. Exact normalized endpoint matches (type, scheme, host, port and rpcPath)
+///    survive reordering.
 /// 2. Same array position with same type handles editing host/port/rpcPath.
 /// 3. A unique remaining existing downloader of the same type handles
 ///    single-downloader endpoint edits.
@@ -246,13 +253,17 @@ fn merge_downloader_credentials(incoming: &mut [DownloaderConfig], existing: &[D
     let mut used = vec![false; existing.len()];
     let mut matched = vec![false; incoming.len()];
 
-    // Pass 1: exact endpoint matches.
+    // Pass 1: exact normalized endpoint matches.
     for (i, dl) in incoming.iter_mut().enumerate() {
+        let incoming_key = downloader_endpoint_key(dl);
         let found = existing.iter().enumerate().position(|(j, ed)| {
-            !used[j]
-                && ed.downloader_type.eq_ignore_ascii_case(&dl.downloader_type)
-                && ed.host == dl.host
-                && ed.port == dl.port
+            if used[j] || !ed.downloader_type.eq_ignore_ascii_case(&dl.downloader_type) {
+                return false;
+            }
+            match (&incoming_key, downloader_endpoint_key(ed)) {
+                (Some(a), Some(b)) => a == &b,
+                _ => ed.host == dl.host && ed.port == dl.port,
+            }
         });
         if let Some(j) = found {
             used[j] = true;
@@ -317,7 +328,7 @@ async fn create_task(
         .map_err(|e| AppError::bad_request(format!("{e:#}")))?;
 
     let _lock = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut config = config::read_config_raw(&state.config_path)?;
+    let mut config = config::read_config_values(&state.config_path)?;
 
     if config.contains_key(&name) {
         return Err(AppError::conflict(format!(
@@ -325,8 +336,10 @@ async fn create_task(
         )));
     }
 
-    config.insert(name, req.config.clone());
-    config::write_config_raw(&state.config_path, &config)?;
+    let value = serde_yaml::to_value(&req.config)
+        .map_err(|e| AppError::bad_request(format!("failed to serialize task config: {e}")))?;
+    config.insert(name, value);
+    config::write_config_values(&state.config_path, &config)?;
     // reload is triggered by the file watcher (debounce=5s, first tick immediate)
 
     Ok((StatusCode::CREATED, Json(req.config.mask_credentials())))
@@ -354,19 +367,28 @@ async fn update_task(
         .map_err(|e| AppError::bad_request(format!("{e:#}")))?;
 
     let _lock = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut config = config::read_config_raw(&state.config_path)?;
+    let mut config = config::read_config_values(&state.config_path)?;
 
-    let existing = config
+    let existing_value = config
         .get(&name)
         .ok_or_else(|| AppError::not_found(format!("Task '{name}' not found")))?;
+    // Preserve credentials from existing downloaders when the task is
+    // structurally valid. An invalid existing task can still be replaced.
+    let existing_downloaders = serde_yaml::from_value::<crate::config::TaskConfig>(
+        existing_value.clone(),
+    )
+    .map(|tc| tc.downloaders)
+    .unwrap_or_default();
 
-    merge_downloader_credentials(&mut incoming.downloaders, &existing.downloaders);
+    merge_downloader_credentials(&mut incoming.downloaders, &existing_downloaders);
     for dl in incoming.downloaders.iter_mut() {
         normalize_downloader_credentials(dl);
     }
 
-    config.insert(name.clone(), incoming.clone());
-    config::write_config_raw(&state.config_path, &config)?;
+    let value = serde_yaml::to_value(&incoming)
+        .map_err(|e| AppError::bad_request(format!("failed to serialize task config: {e}")))?;
+    config.insert(name.clone(), value);
+    config::write_config_values(&state.config_path, &config)?;
     // reload is triggered by the file watcher
 
     Ok(Json(incoming.mask_credentials()))
@@ -377,13 +399,13 @@ async fn delete_task(
     Path(name): Path<String>,
 ) -> Result<String, AppError> {
     let _lock = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut config = config::read_config_raw(&state.config_path)?;
+    let mut config = config::read_config_values(&state.config_path)?;
 
     if config.shift_remove(&name).is_none() {
         return Err(AppError::not_found(format!("Task '{name}' not found")));
     }
 
-    config::write_config_raw(&state.config_path, &config)?;
+    config::write_config_values(&state.config_path, &config)?;
     // reload is triggered by the file watcher
 
     Ok(format!("Task '{name}' deleted successfully"))
@@ -489,6 +511,25 @@ mod tests {
         let mut incoming = vec![dl("aria2c", Some("new.local"), Some(6801), None)];
         merge_downloader_credentials(&mut incoming, &existing);
         assert_eq!(incoming[0].token.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn preserves_credentials_when_same_host_uses_different_rpc_paths() {
+        let mut first = dl("aria2c", Some("nas"), Some(6800), Some("secret-a"));
+        first.rpc_path = Some("/jsonrpc-a".into());
+        let mut second = dl("aria2c", Some("nas"), Some(6800), Some("secret-b"));
+        second.rpc_path = Some("/jsonrpc-b".into());
+        let existing = vec![first, second];
+
+        let mut incoming_first = dl("aria2c", Some("nas"), Some(6800), None);
+        incoming_first.rpc_path = Some("/jsonrpc-b".into());
+        let mut incoming_second = dl("aria2c", Some("nas"), Some(6800), None);
+        incoming_second.rpc_path = Some("/jsonrpc-a".into());
+        let mut incoming = vec![incoming_first, incoming_second];
+
+        merge_downloader_credentials(&mut incoming, &existing);
+        assert_eq!(incoming[0].token.as_deref(), Some("secret-b"));
+        assert_eq!(incoming[1].token.as_deref(), Some("secret-a"));
     }
 
     #[test]

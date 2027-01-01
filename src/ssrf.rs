@@ -6,6 +6,7 @@
 //! may still talk to localhost/LAN addresses.
 
 use std::{
+    fmt,
     io::{Error as IoError, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
@@ -16,6 +17,39 @@ use reqwest::{
 };
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Error produced when a request target is rejected by SSRF policy.
+/// Carried through `reqwest::Error`'s source chain so callers can classify
+/// the failure as permanent instead of retrying it like a network error.
+#[derive(Debug)]
+pub struct BlockedTarget(pub String);
+
+impl fmt::Display for BlockedTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BlockedTarget {}
+
+/// True when a request failed because SSRF protection blocked the target
+/// (either in the custom DNS resolver or the redirect policy).
+pub fn is_blocked_request_error(err: &reqwest::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> =
+        Some(err as &(dyn std::error::Error + 'static));
+    while let Some(e) = source {
+        if e.downcast_ref::<BlockedTarget>().is_some() {
+            return true;
+        }
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            if io.kind() == ErrorKind::PermissionDenied {
+                return true;
+            }
+        }
+        source = e.source();
+    }
+    false
+}
 
 pub struct PublicOnlyResolver;
 
@@ -41,7 +75,7 @@ impl Resolve for PublicOnlyResolver {
 pub fn redirect_policy() -> redirect::Policy {
     redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
-            return attempt.error("too many redirects");
+            return attempt.error(BlockedTarget("too many redirects".into()));
         }
         match ensure_public_url(attempt.url()) {
             Ok(()) => attempt.follow(),
@@ -51,7 +85,7 @@ pub fn redirect_policy() -> redirect::Policy {
                     %reason,
                     "blocked redirect to non-public target"
                 );
-                attempt.error(reason)
+                attempt.error(BlockedTarget(reason))
             }
         }
     })

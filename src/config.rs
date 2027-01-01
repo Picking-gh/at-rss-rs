@@ -293,7 +293,7 @@ fn parse_task(name: String, tc: TaskConfig, cli_interval_min: u64) -> anyhow::Re
     })
 }
 
-fn parse_downloader(dl: &DownloaderConfig) -> anyhow::Result<ParsedDownloader> {
+pub(crate) fn parse_downloader(dl: &DownloaderConfig) -> anyhow::Result<ParsedDownloader> {
     let rpc_type = dl.downloader_type.to_lowercase();
     if rpc_type != "aria2c" && rpc_type != "transmission" && rpc_type != "qbittorrent" {
         anyhow::bail!("unknown downloader type: {}", dl.downloader_type);
@@ -365,16 +365,24 @@ fn parse_downloader(dl: &DownloaderConfig) -> anyhow::Result<ParsedDownloader> {
 
 // ── YAML read/write with lock ───────────────────────────────────────
 
-/// Read raw YAML config into a `Config` map, skipping structurally invalid
-/// tasks so one bad task does not break the API for valid tasks.
-pub fn read_config_raw(path: &Path) -> anyhow::Result<Config> {
+pub type RawConfig = indexmap::IndexMap<String, serde_yaml::Value>;
+
+/// Read the top-level YAML mapping without deserializing individual tasks.
+/// Used by API write paths so tasks that currently fail deserialization are
+/// preserved verbatim instead of being dropped when another task is edited.
+pub fn read_config_values(path: &Path) -> anyhow::Result<RawConfig> {
     let yaml = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("failed to read config: {}", e))?;
     if yaml.trim().is_empty() {
-        return Ok(Config::new());
+        return Ok(RawConfig::new());
     }
-    let raw: indexmap::IndexMap<String, serde_yaml::Value> = serde_yaml::from_str(&yaml)
-        .map_err(|e| anyhow::anyhow!("failed to parse config: {}", e))?;
+    serde_yaml::from_str(&yaml).map_err(|e| anyhow::anyhow!("failed to parse config: {}", e))
+}
+
+/// Read raw YAML config into a `Config` map, skipping structurally invalid
+/// tasks so one bad task does not break the API for valid tasks.
+pub fn read_config_raw(path: &Path) -> anyhow::Result<Config> {
+    let raw = read_config_values(path)?;
     let mut config = Config::new();
     for (name, value) in raw {
         match serde_yaml::from_value(value) {
@@ -443,12 +451,10 @@ fn apply_private_permissions(
     Ok(())
 }
 
-/// Write a `Config` map back to the YAML file atomically (tmp + rename).
-pub fn write_config_raw(path: &Path, config: &Config) -> anyhow::Result<()> {
-    let yaml = serde_yaml::to_string(config)?;
+fn write_config_yaml(path: &Path, yaml: &str) -> anyhow::Result<()> {
     let tmp = path.with_extension("tmp");
     let existing_permissions = std::fs::metadata(path).ok().map(|m| m.permissions());
-    std::fs::write(&tmp, &yaml)?;
+    std::fs::write(&tmp, yaml)?;
     if let Err(e) = apply_private_permissions(&tmp, existing_permissions) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -458,6 +464,13 @@ pub fn write_config_raw(path: &Path, config: &Config) -> anyhow::Result<()> {
         anyhow::anyhow!("failed to rename config file: {e}")
     })?;
     Ok(())
+}
+
+/// Write raw YAML values back atomically, preserving tasks that are not
+/// deserializable as `TaskConfig` (and any unknown fields on other tasks).
+pub fn write_config_values(path: &Path, config: &RawConfig) -> anyhow::Result<()> {
+    let yaml = serde_yaml::to_string(config)?;
+    write_config_yaml(path, &yaml)
 }
 
 #[cfg(test)]
@@ -598,6 +611,34 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(cfg.contains_key("good"));
         assert!(!cfg.contains_key("bad"));
+    }
+
+    #[test]
+    fn raw_config_write_preserves_structurally_invalid_task() {
+        let path = std::env::temp_dir().join(format!(
+            "qat-rss-config-preserve-test-{}-{}.conf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let yaml = "good:\n  downloaders:\n  - type: aria2c\n  feeds:\n  - https://example.com/rss.xml\nbad:\n  downloaders: nope\n";
+        std::fs::write(&path, yaml).unwrap();
+        let mut raw = read_config_values(&path).unwrap();
+        assert!(raw.contains_key("bad"));
+        let tc: TaskConfig = serde_yaml::from_str(
+            "downloaders:\n- type: aria2c\nfeeds:\n- https://example.com/new.xml\n",
+        )
+        .unwrap();
+        raw.insert("new_task".into(), serde_yaml::to_value(tc).unwrap());
+        write_config_values(&path, &raw).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let reparsed: RawConfig = serde_yaml::from_str(&written).unwrap();
+        assert!(reparsed.contains_key("good"));
+        assert!(reparsed.contains_key("new_task"));
+        assert!(reparsed.contains_key("bad"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -99,6 +99,22 @@ match), then constructs a `magnet:?xt=urn:btih:...` URI. All matches in an entry
 are processed in the same cycle. Valid tags: `title`, `link`, `description`,
 `enclosure`, `guid`.
 
+### URL infohash extraction
+
+In normal enclosure mode (no `extracter` configured), the daemon also inspects
+HTTP(S) torrent/enclosure URLs for an infohash in their query string: a
+parameter named `hash`, or **any** query parameter whose value is a valid
+40-character hex or 32-character base32 infohash, is converted directly into a
+`magnet:?xt=urn:btih:...` link instead of downloading the `.torrent` file.
+
+This is an intentional feature for trackers that hide magnet links and only
+expose the infohash through URL parameters. Explicit string/tag extraction via
+the `extracter` regex setting is opt-in per task and can be removed from the
+task configuration at any time; URL query extraction is part of the automatic
+enclosure path and is independent of `extracter`. If a feed's unrelated query
+token happens to match that shape, avoid relying on the automatic enclosure
+path for that feed or adjust the task/feed configuration accordingly.
+
 ## Running
 
 ```bash
@@ -159,7 +175,10 @@ Processed feed items are tracked in `~/.cache/qat-rss-rs.cache` (overridable
 with `--cache-path`; `XDG_CACHE_HOME` is respected). The cache keeps per-GUID
 state together with a global seen-infohash set and a separate global identity
 set for magnets without a parseable btih; legacy v2 text and JSON cache files are
-migrated automatically when present.
+migrated automatically when present. Cache keys are the exact configured feed URL
+and entry GUID; rotating feed URL tokens or non-stable GUIDs only affect per-GUID
+state (seen infohashes still deduplicate globally), so prefer stable feed URLs and
+GUIDs. Run only one daemon instance per cache file.
 
 ## Memory usage
 
