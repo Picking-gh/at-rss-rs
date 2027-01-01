@@ -43,11 +43,11 @@ src/
 | `config.rs` | Load/parse/write YAML config; validate feed URLs, extracter regex and filter groups (skip invalid tasks on load, reject invalid API writes, preserve unparseable tasks on write); parse downloader URLs; normalize filter keywords | `Config`, `RawConfig`, `TaskConfig`, `ParsedTask`, `ParsedFilterConfig`, `IncludeFilter` |
 | `task.rs` | Serial task execution: per-interval fetch → cleanup with retries | `ScheduledTask` |
 | `feed.rs` | Fetch RSS/Atom with bounded response size; evaluate each entry (filter, all enclosure/link candidates, magnet, .torrent, URL query infohash); download .torrent files | `FeedParser`, `EntryAction`, `EntryCandidate` |
-| `cache.rs` | Dedup: tracks per-GUID status/items per feed plus global seen infohash and no-btih magnet key sets; migrates v2/JSON; expires stale non-added markers; rebuilds hash snapshots lazily | `Cache`, `FeedCache`, `CacheItem`, `CacheStatus` |
+| `cache.rs` | Dedup: tracks per-GUID status/items per feed plus global seen infohash and no-btih magnet key sets; migrates v2/JSON; expires stale permanent-failure markers; rebuilds hash snapshots lazily | `Cache`, `FeedCache`, `CacheItem`, `CacheStatus` |
 | `ssrf.rs` | Protect untrusted feed/torrent downloads: public-only DNS resolver, URL pre-check, redirect target validation | `PublicOnlyResolver` |
 | `downloader.rs` | RPC clients for aria2c (JSON-RPC), Transmission (session-id renewal, auth), and qBittorrent (cookie-based SID auth) | `DownloaderClient` |
 | `api.rs` | Axum router: CRUD tasks, SPA static file serving, Bearer-token auth middleware | `ApiState` |
-| `bencode.rs` | Extract SHA1 info-hash from bencoded .torrent files; operates on raw bytes (no alloc) | — |
+| `bencode.rs` | Extract v1 SHA1 info-hash (or v2-only identity key) from bencoded .torrent files; operates on raw bytes | — |
 | `zhconv.rs` | `t2s()` and `normalize()` for Chinese text in filter keywords | — |
 
 ## Data Flow
@@ -138,7 +138,7 @@ The project is a binary, not a library crate. `anyhow` is the right choice per R
 
 ### 2. File watcher watches parent directory
 
-The watcher uses `notify` on the config file's **parent directory**, not the file itself. This survives atomic save (write `.tmp` → `rename`) which inotify-on-file would miss. A relative config path with no directory component watches `.`. Debounced 5 seconds with immediate first tick on change.
+The watcher uses `notify` on the config file's **parent directory**, not the file itself. This survives atomic save (write `.tmp` → `rename`) which inotify-on-file would miss. A relative config path with no directory component watches `.`. Changes are debounced for 5 seconds before triggering a reload.
 
 ### 3. Cache format: tab-separated text (v3)
 
@@ -242,6 +242,8 @@ Ctrl+C and (on Unix) SIGTERM are processed between executions. The shutdown
 future is created once and pinned outside the loop so repeated select iterations
 do not re-register signal handlers.
 
+Signal handlers are installed before startup work and the initial task execution, so Ctrl+C/SIGTERM during startup still triggers graceful shutdown; the shutdown token is checked between due tasks as well as in the scheduler `select!`.
+
 Shutdown sequence:
 1. Cancel file watcher token, join watcher handle
 2. Flush cache one last time
@@ -249,7 +251,7 @@ Shutdown sequence:
 
 ### 10. Transmission session-id renewal
 
-Transmission requires a session-id header. On 409 Conflict, the response contains a new session-id. The client retries once (max 2 attempts, loop bounded) with the refreshed id. Cleanup removes only stopped (`status == 0`) finished torrents (`isFinished` or `percentDone >= 1.0`); actively seeding torrents are kept.
+Transmission requires a session-id header. On 409 Conflict, the response contains a new session-id. The client retries once (max 2 attempts, loop bounded) with the refreshed id. Cleanup removes only stopped (`status == 0`) finished torrents (`isFinished` or `percentDone >= 1.0`); actively seeding torrents are kept. When `downloadDir` is configured, cleanup is limited to torrents from that directory.
 
 ### 11. qBittorrent SID cookie authentication
 

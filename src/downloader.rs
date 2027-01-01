@@ -162,25 +162,18 @@ impl DownloaderClient {
                 rpc_url,
                 token_prefix,
                 client,
-                ..
+                download_dir,
             } => {
-                let _: Result<serde_json::Value, _> = aria2c_call(
-                    client,
-                    rpc_url,
-                    token_prefix,
-                    "aria2.purgeDownloadResult",
-                    vec![],
-                )
-                .await;
+                aria2c_cleanup(client, rpc_url, token_prefix, download_dir).await;
             }
             Self::Transmission {
                 rpc_url,
                 session_id,
                 auth,
                 client,
-                ..
+                download_dir,
             } => {
-                transmission_cleanup(client, rpc_url, session_id, auth).await;
+                transmission_cleanup(client, rpc_url, session_id, auth, download_dir).await;
             }
             Self::Qbittorrent {
                 rpc_url,
@@ -188,9 +181,9 @@ impl DownloaderClient {
                 password,
                 sid,
                 client,
-                ..
+                download_dir,
             } => {
-                qbittorrent_cleanup(client, rpc_url, username, password, sid).await;
+                qbittorrent_cleanup(client, rpc_url, username, password, sid, download_dir).await;
             }
         }
     }
@@ -202,20 +195,28 @@ async fn aria2c_has_torrent(
     token_prefix: &str,
     wanted: &std::collections::HashSet<String>,
 ) -> anyhow::Result<bool> {
-    let calls: [(&str, serde_json::Value); 3] = [
-        ("aria2.tellActive", serde_json::json!(["infoHash"])),
+    let calls: [(&str, Vec<serde_json::Value>); 3] = [
+        ("aria2.tellActive", vec![serde_json::json!(["infoHash"])]),
         (
             "aria2.tellWaiting",
-            serde_json::json!([0, 1000, ["infoHash"]]),
+            vec![
+                serde_json::json!(0),
+                serde_json::json!(1000),
+                serde_json::json!(["infoHash"]),
+            ],
         ),
         (
             "aria2.tellStopped",
-            serde_json::json!([0, 1000, ["infoHash"]]),
+            vec![
+                serde_json::json!(0),
+                serde_json::json!(1000),
+                serde_json::json!(["infoHash"]),
+            ],
         ),
     ];
-    for (method, param) in calls {
+    for (method, params) in calls {
         let items: Vec<serde_json::Value> =
-            aria2c_call(client, rpc_url, token_prefix, method, vec![param]).await?;
+            aria2c_call(client, rpc_url, token_prefix, method, params).await?;
         if items.iter().any(|item| {
             item.get("infoHash")
                 .and_then(serde_json::Value::as_str)
@@ -225,6 +226,81 @@ async fn aria2c_has_torrent(
         }
     }
     Ok(false)
+}
+
+async fn aria2c_cleanup(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    token_prefix: &str,
+    download_dir: &Option<String>,
+) {
+    let Some(expected_dir) = download_dir.as_deref() else {
+        let _: Result<serde_json::Value, _> = aria2c_call(
+            client,
+            rpc_url,
+            token_prefix,
+            "aria2.purgeDownloadResult",
+            vec![],
+        )
+        .await;
+        return;
+    };
+
+    let mut offset = 0u32;
+    loop {
+        let items: Vec<serde_json::Value> = match aria2c_call(
+            client,
+            rpc_url,
+            token_prefix,
+            "aria2.tellStopped",
+            vec![
+                serde_json::json!(offset),
+                serde_json::json!(1000),
+                serde_json::json!(["gid", "dir"]),
+            ],
+        )
+        .await
+        {
+            Ok(items) => items,
+            Err(e) => {
+                warn!("aria2c cleanup list failed: {e}");
+                return;
+            }
+        };
+        let page_len = items.len();
+        for item in items {
+            let dir = item.get("dir").and_then(serde_json::Value::as_str);
+            if !path_matches(Some(expected_dir), dir) {
+                continue;
+            }
+            let Some(gid) = item.get("gid").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let _: Result<serde_json::Value, _> = aria2c_call(
+                client,
+                rpc_url,
+                token_prefix,
+                "aria2.removeDownloadResult",
+                vec![serde_json::json!(gid)],
+            )
+            .await;
+        }
+        if page_len < 1000 {
+            break;
+        }
+        offset = match offset.checked_add(page_len as u32) {
+            Some(next) if next <= 1_000_000 => next,
+            _ => break,
+        };
+    }
+}
+
+fn path_matches(configured: Option<&str>, actual: Option<&str>) -> bool {
+    match configured {
+        None => true,
+        Some(expected) => actual
+            .is_some_and(|value| value.trim_end_matches('/') == expected.trim_end_matches('/')),
+    }
 }
 
 async fn transmission_has_torrent(
@@ -407,6 +483,8 @@ struct TrTorrentInfo {
     is_finished: bool,
     #[serde(rename = "percentDone")]
     percent_done: f64,
+    #[serde(default, rename = "downloadDir")]
+    download_dir: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -519,9 +597,10 @@ async fn transmission_cleanup(
     rpc_url: &str,
     session_id: &Mutex<Option<String>>,
     auth: &Option<(String, String)>,
+    download_dir: &Option<String>,
 ) {
     let args = TrTorrentGet {
-        fields: vec!["id", "status", "isFinished", "percentDone"],
+        fields: vec!["id", "status", "isFinished", "percentDone", "downloadDir"],
     };
     let result = match tr_call(client, rpc_url, session_id, auth, "torrent-get", &args).await {
         Ok(v) => v,
@@ -540,7 +619,11 @@ async fn transmission_cleanup(
     let to_remove: Vec<i64> = list
         .torrents
         .iter()
-        .filter(|t| (t.is_finished || t.percent_done >= 1.0) && t.status == 0)
+        .filter(|t| {
+            (t.is_finished || t.percent_done >= 1.0)
+                && t.status == 0
+                && path_matches(download_dir.as_deref(), t.download_dir.as_deref())
+        })
         .map(|t| t.id)
         .collect();
 
@@ -734,6 +817,8 @@ struct QbtTorrentInfo {
     hash: String,
     state: String,
     progress: f64,
+    #[serde(default, rename = "save_path")]
+    save_path: Option<String>,
 }
 
 async fn qbt_torrents_info(
@@ -807,11 +892,16 @@ async fn qbt_delete_torrents(
     ))
 }
 
-/// Completed/seeding states used by cleanup. qBittorrent reports completed
-/// torrents as `uploading` or with a `*UP` state suffix (pausedUP, queuedUP,
-/// stalledUP, checkingUP, forcedUP), or progress >= 1.0.
-fn qbt_is_completed(progress: f64, state: &str) -> bool {
-    progress >= 1.0 || state.eq_ignore_ascii_case("uploading") || state.ends_with("UP")
+/// Only completed torrents that are stopped/paused are eligible for cleanup.
+/// Actively seeding states (`uploading`, `stalledUP`, `queuedUP`, etc.) are
+/// kept, matching Transmission's stopped-only cleanup semantics.
+fn qbt_should_cleanup(progress: f64, state: &str) -> bool {
+    let stopped = state.eq_ignore_ascii_case("pausedUP")
+        || state.eq_ignore_ascii_case("pausedDL")
+        || state.eq_ignore_ascii_case("stoppedUP")
+        || state.eq_ignore_ascii_case("stoppedDL");
+    let finished = progress >= 1.0 || state.ends_with("UP") || state.ends_with("up");
+    stopped && finished
 }
 
 async fn qbittorrent_cleanup(
@@ -820,6 +910,7 @@ async fn qbittorrent_cleanup(
     username: &Option<String>,
     password: &Option<String>,
     sid: &Mutex<Option<String>>,
+    download_dir: &Option<String>,
 ) {
     if let Err(e) = qbittorrent_ensure_login(client, rpc_url, username, password, sid).await {
         warn!("qbittorrent cleanup login failed: {e}");
@@ -836,7 +927,10 @@ async fn qbittorrent_cleanup(
 
     let completed: Vec<&str> = list
         .iter()
-        .filter(|t| qbt_is_completed(t.progress, &t.state))
+        .filter(|t| {
+            qbt_should_cleanup(t.progress, &t.state)
+                && path_matches(download_dir.as_deref(), t.save_path.as_deref())
+        })
         .map(|t| t.hash.as_str())
         .collect();
 
@@ -857,12 +951,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qbt_completed_states_include_uploading_and_up_suffix() {
-        assert!(qbt_is_completed(1.0, "stalledDL"));
-        assert!(qbt_is_completed(0.5, "uploading"));
-        assert!(qbt_is_completed(0.5, "pausedUP"));
-        assert!(qbt_is_completed(0.5, "checkingUP"));
-        assert!(!qbt_is_completed(0.5, "downloading"));
+    fn qbt_cleanup_only_removes_stopped_completed_torrents() {
+        assert!(qbt_should_cleanup(1.0, "pausedUP"));
+        assert!(qbt_should_cleanup(1.0, "stoppedUP"));
+        assert!(qbt_should_cleanup(1.0, "pausedDL"));
+        assert!(qbt_should_cleanup(1.0, "stoppedDL"));
+        assert!(!qbt_should_cleanup(0.5, "pausedDL"));
+        assert!(!qbt_should_cleanup(0.5, "uploading"));
+        assert!(!qbt_should_cleanup(1.0, "uploading"));
+        assert!(!qbt_should_cleanup(1.0, "stalledUP"));
+        assert!(!qbt_should_cleanup(0.5, "downloading"));
+        assert!(!qbt_should_cleanup(1.0, "checkingUP"));
+    }
+
+    #[test]
+    fn cleanup_path_scope_matches_configured_download_dir() {
+        assert!(path_matches(None, Some("/downloads")));
+        assert!(path_matches(Some("/downloads"), Some("/downloads/")));
+        assert!(!path_matches(Some("/downloads"), Some("/other")));
+        assert!(!path_matches(Some("/downloads"), None));
     }
 
     #[test]

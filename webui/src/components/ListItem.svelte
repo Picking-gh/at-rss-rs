@@ -71,7 +71,11 @@
 </script>
 
 <li
-  class="list-item {draggable ? 'draggable-item' : ''}"
+  class={{
+    "list-item": true,
+    "draggable-item": draggable,
+    "drag-over": draggable && isDraggedOver,
+  }}
   data-index={index}
   {draggable}
   ondragstart={handleDragStart}
@@ -79,7 +83,6 @@
   ondragleave={handleDragLeave}
   ondrop={handleDrop}
   ondragend={handleDragEnd}
-  class:drag-over={draggable && isDraggedOver}
 >
   {#if draggable}
     <span class="drag-handle">::</span>

@@ -253,7 +253,7 @@
     {#snippet body()}
       <div class="form-group">
         <label for="task-name-input">Task Name</label>
-        <input id="task-name-input" type="text" bind:value={newTaskName} class:error={nameInputError} class="modal-input" placeholder="Input a task name" />
+        <input id="task-name-input" type="text" bind:value={newTaskName} class={{ "modal-input": true, error: !!nameInputError }} placeholder="Input a task name" />
         {#if nameInputError}
           <p class="error-message">{nameInputError}</p>
         {/if}
@@ -277,7 +277,7 @@
     {#snippet body()}
       <div class="form-group">
         <label for="token-input">API Token</label>
-        <input id="token-input" type="password" bind:value={tokenInput} class:error={tokenError} class="modal-input" placeholder="Enter your API token" />
+        <input id="token-input" type="password" bind:value={tokenInput} class={{ "modal-input": true, error: !!tokenError }} placeholder="Enter your API token" />
         {#if tokenError}
           <p class="error-message">{tokenError}</p>
         {/if}
@@ -312,10 +312,12 @@
          {#each Object.keys(tasks) as taskName (taskName)}
            <li>
              <button
-               class="task-button"
-               class:active={taskName === selectedTaskName}
-               class:new-task={tasks[taskName]?.isNew}
-               class:modified-task={tasks[taskName]?.isModified && !tasks[taskName]?.isNew}
+               class={{
+                 "task-button": true,
+                 active: taskName === selectedTaskName,
+                 "new-task": !!tasks[taskName]?.isNew,
+                 "modified-task": !!tasks[taskName]?.isModified && !tasks[taskName]?.isNew,
+               }}
                onclick={() => selectTask(taskName)}
              >
                {taskName}

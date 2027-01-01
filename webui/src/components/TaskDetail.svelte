@@ -104,8 +104,11 @@
       const method = isNew ? "POST" : "PUT";
       const url = isNew ? "/api/tasks" : `/api/tasks/${encodeURIComponent(taskName)}`;
       const configToSave = {
-        ...internalTaskConfig,
+        interval: internalTaskConfig.interval ?? null,
         downloaders: (internalTaskConfig.downloaders || []).map(cleanDownloaderForSave),
+        feeds: internalTaskConfig.feeds ?? [],
+        filter: internalTaskConfig.filter ?? null,
+        extracter: internalTaskConfig.extracter ?? null,
       };
       const bodyPayload = isNew ? { config: configToSave, name: taskName } : configToSave;
       const body = JSON.stringify(bodyPayload);
@@ -148,49 +151,49 @@
 <div id="task-form-container" class="task-detail-container">
   <form onsubmit={handleSave} class="tab-container">
     <div class="tab-header">
-      <button type="button" class:active={activeTab === 'downloaders'} class="tab-button" onclick={() => setActiveTab('downloaders')}>
+      <button type="button" class={{ "tab-button": true, active: activeTab === 'downloaders' }} onclick={() => setActiveTab('downloaders')}>
         Downloaders
       </button>
-      <button type="button" class:active={activeTab === 'feeds'} class="tab-button" onclick={() => setActiveTab('feeds')}>
+      <button type="button" class={{ "tab-button": true, active: activeTab === 'feeds' }} onclick={() => setActiveTab('feeds')}>
         Feeds
       </button>
-      <button type="button" class:active={activeTab === 'include'} class="tab-button" onclick={() => setActiveTab('include')}>
+      <button type="button" class={{ "tab-button": true, active: activeTab === 'include' }} onclick={() => setActiveTab('include')}>
         Include
       </button>
-      <button type="button" class:active={activeTab === 'exclude'} class="tab-button" onclick={() => setActiveTab('exclude')}>
+      <button type="button" class={{ "tab-button": true, active: activeTab === 'exclude' }} onclick={() => setActiveTab('exclude')}>
         Exclude
       </button>
-      <button type="button" class:active={activeTab === 'extracter'} class="tab-button" onclick={() => setActiveTab('extracter')}>
+      <button type="button" class={{ "tab-button": true, active: activeTab === 'extracter' }} onclick={() => setActiveTab('extracter')}>
         Extracter
       </button>
     </div>
 
     <div class="tab-content">
-      <div class:active={activeTab === 'downloaders'} class="tab-pane" data-tab-title="Downloaders">
+      <div class={{ "tab-pane": true, active: activeTab === 'downloaders' }} data-tab-title="Downloaders">
         <div class="tab-form-section">
           <DownloaderSection downloaders={internalTaskConfig.downloaders} update={handleDownloaderUpdate} />
         </div>
       </div>
 
-      <div class:active={activeTab === 'feeds'} class="tab-pane" data-tab-title="Feeds">
+      <div class={{ "tab-pane": true, active: activeTab === 'feeds' }} data-tab-title="Feeds">
         <div class="tab-form-section">
           <FeedSection feeds={internalTaskConfig.feeds} update={handleFeedUpdate} />
         </div>
       </div>
 
-      <div class:active={activeTab === 'include'} class="tab-pane" data-tab-title="Include Filters">
+      <div class={{ "tab-pane": true, active: activeTab === 'include' }} data-tab-title="Include Filters">
         <div class="tab-form-section">
           <FilterSection filter={internalTaskConfig.filter} type="include" update={handleFilterUpdate} />
         </div>
       </div>
 
-      <div class:active={activeTab === 'exclude'} class="tab-pane" data-tab-title="Exclude Filters">
+      <div class={{ "tab-pane": true, active: activeTab === 'exclude' }} data-tab-title="Exclude Filters">
         <div class="tab-form-section">
           <FilterSection filter={internalTaskConfig.filter} type="exclude" update={handleFilterUpdate} />
         </div>
       </div>
 
-      <div class:active={activeTab === 'extracter'} class="tab-pane" data-tab-title="Extracter">
+      <div class={{ "tab-pane": true, active: activeTab === 'extracter' }} data-tab-title="Extracter">
         <div class="tab-form-section">
           <ExtracterSection extracter={internalTaskConfig.extracter} update={handleExtracterUpdate} />
         </div>

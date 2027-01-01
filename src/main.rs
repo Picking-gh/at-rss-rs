@@ -74,6 +74,25 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
+    // Register shutdown signal handlers before any potentially long startup
+    // work (config load, cache warm-up, initial task execution).
+    let shutdown_token = CancellationToken::new();
+    spawn_shutdown_listener(shutdown_token.clone());
+
+    // ── Reload channel + file watcher ───────────────────────────────
+    // Start the watcher before loading the config and healthy-check it before
+    // continuing, so edits during startup or API startup are not missed.
+    let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(());
+    let watcher_cancel = CancellationToken::new();
+    let (watcher_ready_tx, watcher_ready_rx) = tokio::sync::oneshot::channel();
+    let watcher_handle = tokio::spawn(watch_config_file(
+        cli.config.clone(),
+        reload_tx,
+        watcher_cancel.clone(),
+        watcher_ready_tx,
+    ));
+    let _ = watcher_ready_rx.await;
+
     // ── Load initial config ─────────────────────────────────────────
     info!(path = %cli.config.display(), "loading config");
     let parsed_tasks = config::load_config(&cli.config, cli.default_fetch_interval)?;
@@ -104,9 +123,6 @@ async fn main() -> anyhow::Result<()> {
     let _cache_lock = acquire_instance_lock(&lock_path)?;
     let cache = Cache::new(cli.cache_path.as_deref())?;
     let cache = Arc::new(Mutex::new(cache));
-
-    // ── Reload channel (API writes → file watcher → reload) ─────────
-    let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(());
 
     // ── Start web server ────────────────────────────────────────────
     let api_token = resolve_api_token(&cli)?;
@@ -156,22 +172,13 @@ async fn main() -> anyhow::Result<()> {
         .map(|pt| task::ScheduledTask::from_parsed(pt, cli.allow_private_network))
         .collect::<anyhow::Result<_>>()?;
 
-    // ── File watcher ────────────────────────────────────────────────
-    let watcher_cancel = CancellationToken::new();
-    let watcher_config = cli.config.clone();
-    let watcher_handle = tokio::spawn(watch_config_file(
-        watcher_config,
-        reload_tx,
-        watcher_cancel.clone(),
-    ));
-
     // ── Main loop: serial scheduler ─────────────────────────────────
-    // Register signal handlers once and reuse the same future across loop
-    // iterations so a signal cannot be missed when the select is re-created.
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
     let mut reload_enabled = true;
-    loop {
+    'main: loop {
+        if shutdown_token.is_cancelled() {
+            info!("shutting down...");
+            break;
+        }
         let now = Instant::now();
         let next_due = tasks
             .iter()
@@ -182,6 +189,10 @@ async fn main() -> anyhow::Result<()> {
         if next_due <= now {
             // Run all due tasks serially
             for task in &mut tasks {
+                if shutdown_token.is_cancelled() {
+                    info!("shutting down...");
+                    break 'main;
+                }
                 if task.next_run <= now {
                     task.execute(&cache, &http_client).await;
                     task.next_run = Instant::now()
@@ -196,7 +207,7 @@ async fn main() -> anyhow::Result<()> {
 
         let sleep_dur = next_due - now;
         tokio::select! {
-            _ = &mut shutdown => {
+            _ = shutdown_token.cancelled() => {
                 info!("shutting down...");
                 break;
             }
@@ -340,27 +351,47 @@ fn resolve_api_token(cli: &Cli) -> anyhow::Result<String> {
     Ok(std::env::var("QAT_RSS_TOKEN").unwrap_or_default())
 }
 
-/// Wait for Ctrl+C or (on Unix) SIGTERM.
-async fn shutdown_signal() {
+/// Install Ctrl+C / SIGTERM handlers synchronously and cancel `token` when a
+/// shutdown signal arrives. The Unix streams register their OS handlers as
+/// soon as `signal()` returns, so signals during startup task execution are
+/// captured instead of terminating the process with the default action.
+fn spawn_shutdown_listener(token: CancellationToken) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal as unix_signal, SignalKind};
-        let mut terminate = match unix_signal(SignalKind::terminate()) {
-            Ok(sig) => sig,
-            Err(e) => {
-                warn!(%e, "failed to install SIGTERM handler, only handling Ctrl+C");
-                let _ = tokio::signal::ctrl_c().await;
+
+        let interrupt = unix_signal(SignalKind::interrupt());
+        let terminate = unix_signal(SignalKind::terminate());
+        let (mut interrupt, mut terminate) = match (interrupt, terminate) {
+            (Ok(interrupt), Ok(terminate)) => (interrupt, terminate),
+            (interrupt, terminate) => {
+                let err = interrupt.err().or_else(|| terminate.err());
+                warn!(
+                    error = ?err,
+                    "failed to install Unix signal handlers, falling back to Ctrl+C"
+                );
+                tokio::spawn(async move {
+                    let _ = tokio::signal::ctrl_c().await;
+                    token.cancel();
+                });
                 return;
             }
         };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = terminate.recv() => {}
-        }
+
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            token.cancel();
+        });
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            token.cancel();
+        });
     }
 }
 
@@ -370,6 +401,7 @@ async fn watch_config_file(
     path: PathBuf,
     tx: tokio::sync::watch::Sender<()>,
     cancel: CancellationToken,
+    ready: tokio::sync::oneshot::Sender<()>,
 ) {
     use notify::{RecursiveMode, Watcher};
     use tokio::sync::mpsc;
@@ -385,6 +417,7 @@ async fn watch_config_file(
         Ok(w) => w,
         Err(e) => {
             error!(%e, "failed to create file watcher; hot reload disabled");
+            let _ = ready.send(());
             // Keep the watch sender alive so the main loop does not treat the
             // closed channel as an endless stream of config-change events.
             cancel.cancelled().await;
@@ -399,11 +432,13 @@ async fn watch_config_file(
         .unwrap_or_else(|| PathBuf::from("."));
     if let Err(e) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
         error!(%e, dir = %watch_dir.display(), "failed to watch config directory; hot reload disabled");
+        let _ = ready.send(());
         cancel.cancelled().await;
         return;
     }
 
     info!(path = %path.display(), "watching config file for changes");
+    let _ = ready.send(());
 
     let mut debounce: Option<tokio::time::Interval> = None;
     const DEBOUNCE: Duration = Duration::from_secs(5);

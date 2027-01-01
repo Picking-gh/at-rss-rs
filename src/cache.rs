@@ -101,13 +101,19 @@ impl CacheItem {
     }
 }
 
+/// Identities extracted from a downloaded .torrent file, cached in memory to
+/// avoid re-downloading the same URL across candidates and poll cycles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentUrlHashes {
+    pub info_hashes: Vec<String>,
+    pub no_hash_key: Option<String>,
+}
+
 /// Data stored for each feed URL.
 #[derive(Debug, Clone, Default)]
 pub struct FeedCache {
     /// Map of GUID → processing state.
     pub items: HashMap<String, CacheItem>,
-    /// When this feed was last updated.
-    pub timestamp: u64, // unix seconds
 }
 
 /// Persistent cache of processed feed items.
@@ -122,9 +128,9 @@ pub struct Cache {
     seen_hashes: HashSet<String>,
     /// Global set of canonical no-btih magnet identity keys.
     seen_no_hash: HashSet<String>,
-    /// In-memory URL→infohash cache for downloaded .torrent files, used to
+    /// In-memory URL→identity cache for downloaded .torrent files, used to
     /// avoid re-downloading the same URL across candidates/poll cycles.
-    torrent_url_hashes: HashMap<String, Vec<String>>,
+    torrent_url_hashes: HashMap<String, TorrentUrlHashes>,
     file_path: PathBuf,
     /// Lazily rebuilt snapshot of `seen_hashes`.
     info_hashes: Arc<HashSet<String>>,
@@ -228,13 +234,7 @@ impl Cache {
         let mut feed_changed = false;
 
         {
-            let entry = self
-                .data
-                .entry(feed_url.to_owned())
-                .or_insert_with(|| FeedCache {
-                    items: HashMap::new(),
-                    timestamp: now_secs(),
-                });
+            let entry = self.data.entry(feed_url.to_owned()).or_default();
 
             for (guid, item) in items {
                 let existing = entry.items.get(guid);
@@ -260,10 +260,6 @@ impl Cache {
                     }
                 }
             }
-
-            if feed_changed {
-                entry.timestamp = now_secs();
-            }
         }
 
         if feed_changed {
@@ -285,19 +281,33 @@ impl Cache {
         }
     }
 
-    pub fn get_torrent_hashes(&self, url: &str) -> Option<Vec<String>> {
+    pub fn get_torrent_hashes(&self, url: &str) -> Option<TorrentUrlHashes> {
         self.torrent_url_hashes.get(url).cloned()
     }
 
-    pub fn record_torrent_hashes(&mut self, url: &str, hashes: &[String]) {
-        if hashes.is_empty() {
+    pub fn record_torrent_hashes(
+        &mut self,
+        url: &str,
+        hashes: &[String],
+        no_hash_key: Option<&str>,
+    ) {
+        if hashes.is_empty() && no_hash_key.is_none() {
             return;
         }
-        let entry = self.torrent_url_hashes.entry(url.to_owned()).or_default();
+        let entry = self
+            .torrent_url_hashes
+            .entry(url.to_owned())
+            .or_insert_with(|| TorrentUrlHashes {
+                info_hashes: Vec::new(),
+                no_hash_key: None,
+            });
         for hash in hashes {
-            if !entry.contains(hash) {
-                entry.push(hash.clone());
+            if !entry.info_hashes.contains(hash) {
+                entry.info_hashes.push(hash.clone());
             }
+        }
+        if let Some(key) = no_hash_key {
+            entry.no_hash_key = Some(key.to_owned());
         }
     }
 
@@ -327,7 +337,6 @@ impl Cache {
     pub fn remove_item(&mut self, feed_url: &str, guid: &str) {
         if let Some(fc) = self.data.get_mut(feed_url) {
             if fc.items.remove(guid).is_some() {
-                fc.timestamp = now_secs();
                 self.dirty_disk.set(true);
             }
         }
@@ -601,9 +610,6 @@ fn parse_v3_line(line: &str, loaded: &mut LoadedCache) -> bool {
     };
     let entry = loaded.data.entry(feed_url).or_default();
     entry.items.insert(guid, item);
-    if timestamp > entry.timestamp {
-        entry.timestamp = timestamp;
-    }
     true
 }
 
@@ -647,9 +653,6 @@ fn parse_v2_line(line: &str, loaded: &mut LoadedCache) -> bool {
 
     let entry = loaded.data.entry(feed_url).or_default();
     entry.items.insert(guid, item);
-    if timestamp > entry.timestamp {
-        entry.timestamp = timestamp;
-    }
     true
 }
 
@@ -706,11 +709,7 @@ fn save_cache_file(
                     .as_deref()
                     .map(escape_field)
                     .unwrap_or_default(),
-                if item.timestamp == 0 {
-                    fc.timestamp
-                } else {
-                    item.timestamp
-                },
+                item.timestamp,
             )?;
         }
     }
@@ -786,13 +785,7 @@ fn load_json_cache(path: &Path) -> LoadedCache {
         } else {
             legacy.timestamp
         };
-        let entry = loaded
-            .data
-            .entry(feed_url.clone())
-            .or_insert_with(|| FeedCache {
-                items: HashMap::new(),
-                timestamp: legacy_timestamp,
-            });
+        let entry = loaded.data.entry(feed_url.clone()).or_default();
         for (guid, raw_hashes) in legacy.items {
             let mut hashes = Vec::new();
             let mut no_hash_key = None;
@@ -951,11 +944,19 @@ mod tests {
         assert!(cache
             .get_torrent_hashes("https://example.com/a.torrent")
             .is_none());
-        cache.record_torrent_hashes("https://example.com/a.torrent", &["abc".into()]);
-        assert_eq!(
-            cache.get_torrent_hashes("https://example.com/a.torrent"),
-            Some(vec!["abc".to_owned()])
-        );
+        cache.record_torrent_hashes("https://example.com/a.torrent", &["abc".into()], None);
+        let cached = cache
+            .get_torrent_hashes("https://example.com/a.torrent")
+            .unwrap();
+        assert_eq!(cached.info_hashes, vec!["abc".to_owned()]);
+        assert!(cached.no_hash_key.is_none());
+
+        cache.record_torrent_hashes("https://example.com/b.torrent", &[], Some("v2:deadbeef"));
+        let cached = cache
+            .get_torrent_hashes("https://example.com/b.torrent")
+            .unwrap();
+        assert!(cached.info_hashes.is_empty());
+        assert_eq!(cached.no_hash_key.as_deref(), Some("v2:deadbeef"));
         assert!(!cache.dirty_disk.get());
     }
 

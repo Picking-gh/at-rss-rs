@@ -400,17 +400,30 @@ impl FeedParser {
 /// Maximum .torrent file size (10 MiB), matches Go version for safety.
 const MAX_TORRENT_SIZE: usize = 10 << 20;
 
-/// Download a .torrent file from `url`, compute its info-hash.
+/// Outcome of downloading and parsing a .torrent file.
+pub enum TorrentDownload {
+    /// Parsed successfully; either v1 info-hashes or a v2-only identity key.
+    Found {
+        info_hashes: Vec<String>,
+        no_hash_key: Option<String>,
+    },
+    /// Permanent failure for this URL/entry (4xx, oversized, malformed, SSRF).
+    Permanent,
+    /// Transient failure; caller may retry on the next poll.
+    Retryable,
+}
+
+/// Download a .torrent file from `url`, extract its v1 info-hash or v2 identity.
 /// Uses the provided `client` for connection reuse.
 pub async fn download_torrent(
     client: &reqwest::Client,
     url: &str,
     allow_private_network: bool,
-) -> Option<Vec<String>> {
+) -> TorrentDownload {
     if !allow_private_network {
         if let Err(reason) = crate::ssrf::ensure_public_url_str(url) {
             warn!(url = %crate::ssrf::redact_url(url), %reason, "blocked torrent URL");
-            return Some(vec![]);
+            return TorrentDownload::Permanent;
         }
     }
 
@@ -419,11 +432,11 @@ pub async fn download_torrent(
         Err(e) => {
             if !allow_private_network && crate::ssrf::is_blocked_request_error(&e) {
                 warn!(url = %crate::ssrf::redact_url(url), "torrent request blocked by network policy");
-                return Some(vec![]); // permanent skip
+                return TorrentDownload::Permanent;
             }
             let e = e.without_url();
             warn!(url = %crate::ssrf::redact_url(url), %e, "torrent download network error");
-            return None; // transient — caller may retry
+            return TorrentDownload::Retryable;
         }
     };
 
@@ -432,32 +445,35 @@ pub async fn download_torrent(
         if is_permanent_http_status(status) {
             // Permanent failure (403/404) — don't retry
             warn!(url = %crate::ssrf::redact_url(url), %status, "torrent download HTTP client error (skipping permanently)");
-            return Some(vec![]); // empty hashes signals permanent skip
+            return TorrentDownload::Permanent;
         }
         warn!(url = %crate::ssrf::redact_url(url), %status, "torrent download returned non-2xx");
-        return None; // transient/server error — may retry
+        return TorrentDownload::Retryable;
     }
 
     let bytes = match read_body_limited(resp, MAX_TORRENT_SIZE).await {
         Ok(b) => b,
         Err(LimitedBodyError::TooLarge) => {
             warn!(url = %crate::ssrf::redact_url(url), "torrent file too large");
-            return Some(vec![]);
+            return TorrentDownload::Permanent;
         }
         Err(LimitedBodyError::Read(e)) => {
             let e = e.without_url();
             warn!(url = %crate::ssrf::redact_url(url), %e, "failed to read torrent body");
-            return None;
+            return TorrentDownload::Retryable;
         }
     };
-    match crate::bencode::extract_infohash(&bytes) {
-        Some(hashes) => Some(hashes),
+    match crate::bencode::extract_info(&bytes) {
+        Some(info) => TorrentDownload::Found {
+            info_hashes: info.info_hashes,
+            no_hash_key: info.no_hash_key,
+        },
         None => {
             warn!(url = %crate::ssrf::redact_url(url), "torrent file is malformed, marking permanent");
             // Treat malformed content as a permanent failure for this entry:
             // the cached marker expires after 30 days (or on reload), so a
             // temporary bad response does not cause an HTTP request every poll.
-            Some(vec![])
+            TorrentDownload::Permanent
         }
     }
 }
@@ -565,39 +581,23 @@ fn parse_magnet_url(uri: &str) -> Vec<String> {
 }
 
 fn normalize_infohash(s: &str) -> anyhow::Result<String> {
-    let decoded = url_percent_decode(s);
-    match decoded.len() {
+    if !s.is_ascii() {
+        anyhow::bail!("infohash must be ASCII");
+    }
+    match s.len() {
         40 => {
-            hex::decode(&decoded).context("invalid hex infohash")?;
-            Ok(decoded.to_lowercase())
+            hex::decode(s).context("invalid hex infohash")?;
+            Ok(s.to_ascii_lowercase())
         }
         32 => {
-            let bytes = base32_decode(&decoded).context("invalid base32 infohash")?;
+            let bytes = base32_decode(s).context("invalid base32 infohash")?;
             if bytes.len() != 20 {
                 anyhow::bail!("decoded infohash must be 20 bytes");
             }
             Ok(hex::encode(bytes))
         }
-        _ => anyhow::bail!("unexpected infohash length: {}", decoded.len()),
+        _ => anyhow::bail!("unexpected infohash length: {}", s.len()),
     }
-}
-
-fn url_percent_decode(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(decoded) = hex::decode(&bytes[i + 1..i + 3]) {
-                result.push(decoded[0] as char);
-                i += 3;
-                continue;
-            }
-        }
-        result.push(bytes[i] as char);
-        i += 1;
-    }
-    result
 }
 
 fn base32_decode(s: &str) -> anyhow::Result<Vec<u8>> {
@@ -825,5 +825,13 @@ mod tests {
         let hex = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(normalize_infohash(hex).unwrap(), hex);
         assert!(normalize_infohash("zz").is_err());
+    }
+
+    #[test]
+    fn rejects_percent_encoded_and_non_ascii_infohashes() {
+        let hex = "0123456789abcdef0123456789abcdef01234567";
+        let encoded: String = hex.chars().map(|c| format!("%{:02x}", c as u8)).collect();
+        assert!(normalize_infohash(&encoded).is_err());
+        assert!(normalize_infohash("中中中中中中中中中中中中中中中中").is_err());
     }
 }
