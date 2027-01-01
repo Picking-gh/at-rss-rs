@@ -101,14 +101,6 @@ impl CacheItem {
     }
 }
 
-/// Identities extracted from a downloaded .torrent file, cached in memory to
-/// avoid re-downloading the same URL across candidates and poll cycles.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TorrentUrlHashes {
-    pub info_hashes: Vec<String>,
-    pub no_hash_key: Option<String>,
-}
-
 /// Data stored for each feed URL.
 #[derive(Debug, Clone, Default)]
 pub struct FeedCache {
@@ -128,9 +120,9 @@ pub struct Cache {
     seen_hashes: HashSet<String>,
     /// Global set of canonical no-btih magnet identity keys.
     seen_no_hash: HashSet<String>,
-    /// In-memory URL→identity cache for downloaded .torrent files, used to
+    /// In-memory URL→infohash cache for downloaded .torrent files, used to
     /// avoid re-downloading the same URL across candidates/poll cycles.
-    torrent_url_hashes: HashMap<String, TorrentUrlHashes>,
+    torrent_url_hashes: HashMap<String, Vec<String>>,
     file_path: PathBuf,
     /// Lazily rebuilt snapshot of `seen_hashes`.
     info_hashes: Arc<HashSet<String>>,
@@ -281,33 +273,19 @@ impl Cache {
         }
     }
 
-    pub fn get_torrent_hashes(&self, url: &str) -> Option<TorrentUrlHashes> {
+    pub fn get_torrent_hashes(&self, url: &str) -> Option<Vec<String>> {
         self.torrent_url_hashes.get(url).cloned()
     }
 
-    pub fn record_torrent_hashes(
-        &mut self,
-        url: &str,
-        hashes: &[String],
-        no_hash_key: Option<&str>,
-    ) {
-        if hashes.is_empty() && no_hash_key.is_none() {
+    pub fn record_torrent_hashes(&mut self, url: &str, hashes: &[String]) {
+        if hashes.is_empty() {
             return;
         }
-        let entry = self
-            .torrent_url_hashes
-            .entry(url.to_owned())
-            .or_insert_with(|| TorrentUrlHashes {
-                info_hashes: Vec::new(),
-                no_hash_key: None,
-            });
+        let entry = self.torrent_url_hashes.entry(url.to_owned()).or_default();
         for hash in hashes {
-            if !entry.info_hashes.contains(hash) {
-                entry.info_hashes.push(hash.clone());
+            if !entry.contains(hash) {
+                entry.push(hash.clone());
             }
-        }
-        if let Some(key) = no_hash_key {
-            entry.no_hash_key = Some(key.to_owned());
         }
     }
 
@@ -944,19 +922,11 @@ mod tests {
         assert!(cache
             .get_torrent_hashes("https://example.com/a.torrent")
             .is_none());
-        cache.record_torrent_hashes("https://example.com/a.torrent", &["abc".into()], None);
-        let cached = cache
-            .get_torrent_hashes("https://example.com/a.torrent")
-            .unwrap();
-        assert_eq!(cached.info_hashes, vec!["abc".to_owned()]);
-        assert!(cached.no_hash_key.is_none());
-
-        cache.record_torrent_hashes("https://example.com/b.torrent", &[], Some("v2:deadbeef"));
-        let cached = cache
-            .get_torrent_hashes("https://example.com/b.torrent")
-            .unwrap();
-        assert!(cached.info_hashes.is_empty());
-        assert_eq!(cached.no_hash_key.as_deref(), Some("v2:deadbeef"));
+        cache.record_torrent_hashes("https://example.com/a.torrent", &["abc".into()]);
+        assert_eq!(
+            cache.get_torrent_hashes("https://example.com/a.torrent"),
+            Some(vec!["abc".to_owned()])
+        );
         assert!(!cache.dirty_disk.get());
     }
 

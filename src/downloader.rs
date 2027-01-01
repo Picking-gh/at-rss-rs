@@ -115,9 +115,10 @@ impl DownloaderClient {
         }
     }
 
-    /// Best-effort check whether any of `hashes` is already present in this
-    /// downloader. Used after an ambiguous add failure (e.g. timeout after the
-    /// downloader accepted the request) before failing over or retrying.
+    /// Best-effort check whether any of `hashes` (v1 SHA1 info-hashes) is
+    /// already present in this downloader. Used after an ambiguous add failure
+    /// (e.g. timeout after the downloader accepted the request) before failing
+    /// over or retrying.
     pub async fn has_torrent(&self, hashes: &[String]) -> bool {
         if hashes.is_empty() {
             return false;
@@ -189,40 +190,61 @@ impl DownloaderClient {
     }
 }
 
+fn aria2_items_contain_hash(
+    items: &[serde_json::Value],
+    wanted: &std::collections::HashSet<String>,
+) -> bool {
+    items.iter().any(|item| {
+        item.get("infoHash")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|hash| wanted.contains(&hash.to_ascii_lowercase()))
+    })
+}
+
 async fn aria2c_has_torrent(
     client: &reqwest::Client,
     rpc_url: &str,
     token_prefix: &str,
     wanted: &std::collections::HashSet<String>,
 ) -> anyhow::Result<bool> {
-    let calls: [(&str, Vec<serde_json::Value>); 3] = [
-        ("aria2.tellActive", vec![serde_json::json!(["infoHash"])]),
-        (
-            "aria2.tellWaiting",
-            vec![
-                serde_json::json!(0),
-                serde_json::json!(1000),
-                serde_json::json!(["infoHash"]),
-            ],
-        ),
-        (
-            "aria2.tellStopped",
-            vec![
-                serde_json::json!(0),
-                serde_json::json!(1000),
-                serde_json::json!(["infoHash"]),
-            ],
-        ),
-    ];
-    for (method, params) in calls {
-        let items: Vec<serde_json::Value> =
-            aria2c_call(client, rpc_url, token_prefix, method, params).await?;
-        if items.iter().any(|item| {
-            item.get("infoHash")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|hash| wanted.contains(&hash.to_ascii_lowercase()))
-        }) {
-            return Ok(true);
+    let active: Vec<serde_json::Value> = aria2c_call(
+        client,
+        rpc_url,
+        token_prefix,
+        "aria2.tellActive",
+        vec![serde_json::json!(["infoHash"])],
+    )
+    .await?;
+    if aria2_items_contain_hash(&active, wanted) {
+        return Ok(true);
+    }
+
+    for method in ["aria2.tellWaiting", "aria2.tellStopped"] {
+        let mut offset = 0u32;
+        loop {
+            let items: Vec<serde_json::Value> = aria2c_call(
+                client,
+                rpc_url,
+                token_prefix,
+                method,
+                vec![
+                    serde_json::json!(offset),
+                    serde_json::json!(1000),
+                    serde_json::json!(["infoHash"]),
+                ],
+            )
+            .await?;
+            if aria2_items_contain_hash(&items, wanted) {
+                return Ok(true);
+            }
+            let page_len = items.len();
+            if page_len < 1000 {
+                break;
+            }
+            offset = match offset.checked_add(page_len as u32) {
+                Some(next) if next <= 1_000_000 => next,
+                _ => break,
+            };
         }
     }
     Ok(false)
@@ -246,6 +268,9 @@ async fn aria2c_cleanup(
         return;
     };
 
+    // Collect matching GIDs first. Deleting while paginating shifts offsets and
+    // would skip entries that move into earlier pages.
+    let mut gids: Vec<String> = Vec::new();
     let mut offset = 0u32;
     loop {
         let items: Vec<serde_json::Value> = match aria2c_call(
@@ -273,17 +298,9 @@ async fn aria2c_cleanup(
             if !path_matches(Some(expected_dir), dir) {
                 continue;
             }
-            let Some(gid) = item.get("gid").and_then(serde_json::Value::as_str) else {
-                continue;
-            };
-            let _: Result<serde_json::Value, _> = aria2c_call(
-                client,
-                rpc_url,
-                token_prefix,
-                "aria2.removeDownloadResult",
-                vec![serde_json::json!(gid)],
-            )
-            .await;
+            if let Some(gid) = item.get("gid").and_then(serde_json::Value::as_str) {
+                gids.push(gid.to_owned());
+            }
         }
         if page_len < 1000 {
             break;
@@ -292,6 +309,17 @@ async fn aria2c_cleanup(
             Some(next) if next <= 1_000_000 => next,
             _ => break,
         };
+    }
+
+    for gid in gids {
+        let _: Result<serde_json::Value, _> = aria2c_call(
+            client,
+            rpc_url,
+            token_prefix,
+            "aria2.removeDownloadResult",
+            vec![serde_json::json!(gid)],
+        )
+        .await;
     }
 }
 
@@ -325,6 +353,22 @@ async fn transmission_has_torrent(
         }))
 }
 
+fn qbt_torrent_matches(
+    torrent: &QbtTorrentInfo,
+    wanted: &std::collections::HashSet<String>,
+) -> bool {
+    let hash = torrent.hash.to_ascii_lowercase();
+    if wanted.contains(&hash) {
+        return true;
+    }
+    if let Some(v1) = &torrent.infohash_v1 {
+        if wanted.contains(&v1.to_ascii_lowercase()) {
+            return true;
+        }
+    }
+    false
+}
+
 async fn qbittorrent_has_torrent(
     client: &reqwest::Client,
     rpc_url: &str,
@@ -337,7 +381,7 @@ async fn qbittorrent_has_torrent(
     let list = qbt_torrents_info(client, rpc_url, username, password, sid).await?;
     Ok(list
         .iter()
-        .any(|torrent| wanted.contains(&torrent.hash.to_ascii_lowercase())))
+        .any(|torrent| qbt_torrent_matches(torrent, wanted)))
 }
 
 // ── Aria2c JSON-RPC ─────────────────────────────────────────────────
@@ -814,7 +858,12 @@ async fn add_qbittorrent(
 
 #[derive(Deserialize)]
 struct QbtTorrentInfo {
+    /// Torrent ID returned by qBittorrent.
     hash: String,
+    /// v1 infohash exposed by newer qBittorrent versions (useful for hybrid
+    /// torrents whose `hash` field may be a different identifier).
+    #[serde(default)]
+    infohash_v1: Option<String>,
     state: String,
     progress: f64,
     #[serde(default, rename = "save_path")]
@@ -962,6 +1011,37 @@ mod tests {
         assert!(!qbt_should_cleanup(1.0, "stalledUP"));
         assert!(!qbt_should_cleanup(0.5, "downloading"));
         assert!(!qbt_should_cleanup(1.0, "checkingUP"));
+    }
+
+    #[test]
+    fn qbt_presence_matches_v1_hash_fields() {
+        let wanted: std::collections::HashSet<String> =
+            ["c9b681348eb206d6e3a35fe8d4e98ab6e27412a5".to_owned()]
+                .into_iter()
+                .collect();
+        let by_hash = QbtTorrentInfo {
+            hash: "c9b681348eb206d6e3a35fe8d4e98ab6e27412a5".into(),
+            infohash_v1: None,
+            state: "stalledUP".into(),
+            progress: 1.0,
+            save_path: None,
+        };
+        assert!(qbt_torrent_matches(&by_hash, &wanted));
+
+        let by_infohash_v1 = QbtTorrentInfo {
+            hash: "8503fc6f4fa31aaf608bd4a04e250f13f8908124".into(),
+            infohash_v1: Some("c9b681348eb206d6e3a35fe8d4e98ab6e27412a5".into()),
+            state: "stalledUP".into(),
+            progress: 1.0,
+            save_path: None,
+        };
+        assert!(qbt_torrent_matches(&by_infohash_v1, &wanted));
+        assert!(!qbt_torrent_matches(
+            &by_hash,
+            &["ffffffffffffffffffffffffffffffffffffffff".to_owned()]
+                .into_iter()
+                .collect()
+        ));
     }
 
     #[test]

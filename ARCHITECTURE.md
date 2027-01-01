@@ -43,11 +43,11 @@ src/
 | `config.rs` | Load/parse/write YAML config; validate feed URLs, extracter regex and filter groups (skip invalid tasks on load, reject invalid API writes, preserve unparseable tasks on write); parse downloader URLs; normalize filter keywords | `Config`, `RawConfig`, `TaskConfig`, `ParsedTask`, `ParsedFilterConfig`, `IncludeFilter` |
 | `task.rs` | Serial task execution: per-interval fetch → cleanup with retries | `ScheduledTask` |
 | `feed.rs` | Fetch RSS/Atom with bounded response size; evaluate each entry (filter, all enclosure/link candidates, magnet, .torrent, URL query infohash); download .torrent files | `FeedParser`, `EntryAction`, `EntryCandidate` |
-| `cache.rs` | Dedup: tracks per-GUID status/items per feed plus global seen infohash and no-btih magnet key sets; migrates v2/JSON; expires stale permanent-failure markers; rebuilds hash snapshots lazily | `Cache`, `FeedCache`, `CacheItem`, `CacheStatus` |
+| `cache.rs` | Dedup: tracks per-GUID status/items per feed plus global seen infohash and no-btih magnet key sets; migrates legacy cache v2/JSON formats; expires stale permanent-failure markers; rebuilds hash snapshots lazily | `Cache`, `FeedCache`, `CacheItem`, `CacheStatus` |
 | `ssrf.rs` | Protect untrusted feed/torrent downloads: public-only DNS resolver, URL pre-check, redirect target validation | `PublicOnlyResolver` |
 | `downloader.rs` | RPC clients for aria2c (JSON-RPC), Transmission (session-id renewal, auth), and qBittorrent (cookie-based SID auth) | `DownloaderClient` |
 | `api.rs` | Axum router: CRUD tasks, SPA static file serving, Bearer-token auth middleware | `ApiState` |
-| `bencode.rs` | Extract v1 SHA1 info-hash (or v2-only identity key) from bencoded .torrent files; operates on raw bytes | — |
+| `bencode.rs` | Extract v1 SHA1 info-hash from bencoded .torrent files; pure v2-only torrents are reported as unsupported; operates on raw bytes | `TorrentInfo` |
 | `zhconv.rs` | `t2s()` and `normalize()` for Chinese text in filter keywords | — |
 
 ## Data Flow
@@ -55,14 +55,16 @@ src/
 ### Startup
 
 ```
-CLI.parse() → load_config(YAML) → ParsedTask[]
+CLI.parse()
+  ├── Install shutdown listener (Ctrl+C / SIGTERM → CancellationToken)
+  ├── Spawn file watcher (notify, parent dir watch; ready handshake before load)
+  ├── load_config(YAML) → ParsedTask[]
   ├── reqwest::Client (shared, bounded pool: 2 idle/host, 30s timeout, public-only DNS + redirect policy unless --allow-private-network)
   ├── Instance lock (flock on cache lock file; second daemon exits)
   ├── Cache::new()  (~/.cache/qat-rss-rs.cache or --cache-path, XDG_CACHE_HOME aware, migrate old text/JSON)
   ├── Web server (axum, if --web-listen)
   │     └── API validates config → writes config file → file watcher → reload trigger
-  ├── ScheduledTask[] (one per configured task, all due immediately)
-  └── File watcher (notify, parent dir watch for atomic save)
+  └── ScheduledTask[] (one per configured task, all due immediately)
 ```
 
 ### Main Loop (`main.rs`)
@@ -138,7 +140,7 @@ The project is a binary, not a library crate. `anyhow` is the right choice per R
 
 ### 2. File watcher watches parent directory
 
-The watcher uses `notify` on the config file's **parent directory**, not the file itself. This survives atomic save (write `.tmp` → `rename`) which inotify-on-file would miss. A relative config path with no directory component watches `.`. Changes are debounced for 5 seconds before triggering a reload.
+The watcher uses `notify` on the config file's **parent directory**, not the file itself. This survives atomic save (write `.tmp` → `rename`) which inotify-on-file would miss. A relative config path with no directory component watches `.`. Changes are debounced for 5 seconds before triggering a reload. The watcher starts before the initial config load and reports a ready signal, so edits made during startup are already observed.
 
 ### 3. Cache format: tab-separated text (v3)
 
@@ -150,13 +152,13 @@ The watcher uses `notify` on the config file's **parent directory**, not the fil
 F\thttps://...\tguid-abc\tadded\tabc123,def456\t\t1719234567
 H\tabc123
 H\tdef456
-N\txt:["urn:btmh:1220abcd"]
+N\txt:["urn:sha1:abcd"]
 ```
 
 - `F` records store per-GUID processing state (`added` / `skipped` / `permanent`).
 - `H` records are a **global seen infohash set**, separate from GUID state, so updating a GUID to a different torrent never forgets old hashes.
-- `N` records are global canonical identity keys for magnets without a parseable btih (sorted `xt` values, or full URI fallback); they are kept separate from infohashes and never treated as infohashes.
-- v2 text caches (`feed_url\tguid\thashes\ttimestamp`) and old JSON caches migrate on first load; the legacy `!added-no-infohash` marker becomes an `added` item with a legacy key.
+- `N` records are global canonical identity keys for magnet links without a parseable btih (sorted `xt` values, or full URI fallback); they are kept separate from infohashes and never treated as infohashes. No BitTorrent v2 hash semantics are used: pure v2-only `.torrent` files and `urn:btmh`-only magnets are unsupported and skipped, while hybrid `.torrent` files are handled through their v1 SHA1 info-hash.
+- Legacy cache-format v2 text caches (`feed_url\tguid\thashes\ttimestamp`) and old JSON caches migrate on first load; the legacy `!added-no-infohash` marker becomes an `added` item with a legacy key.
 
 Why not JSON/SQLite?
 - **Human-readable**: grep/awk friendly for debugging
@@ -187,7 +189,7 @@ provides interior mutability for `&self` methods without adding a nested Mutex.
 ### 5. Two-phase entry processing
 
 Step 1 (synchronous): evaluate entry → returns all `EntryCandidate`s found in the entry (all matching trick-mode hashes, all enclosure/link magnets and `.torrent` URLs).  
-Step 2 (async): download any `.torrent` candidate files. Downloads are processed serially per feed after entry evaluation; an in-memory URL→infohash cache avoids re-downloading the same `.torrent` URL across candidates and poll cycles within one process run.
+Step 2 (async): download any `.torrent` candidate files. Downloads are processed serially per feed after entry evaluation; an in-memory URL→infohash cache avoids re-downloading the same `.torrent` URL across candidates and poll cycles within one process run. Pure v2-only torrents are marked unsupported and not added to downloaders.
 
 Benefits:
 - Entries evaluated without holding lock or consuming connections
@@ -197,18 +199,21 @@ Benefits:
 ### 5b. Ambiguous downloader failures
 
 When a downloader add call returns an error, the client performs a best-effort
-presence query for the torrent's infohashes (aria2c `tellActive`/`tellWaiting`/
-`tellStopped`, Transmission `torrent-get` with `hashString`, qBittorrent
-`torrents/info`). If the torrent is already present, the add is treated as
-successful so timeout-after-accept does not trigger failover duplicates or
-endless retries. Trick-mode extraction returns all matches from an entry in one
-pass, keeping re-evaluation idempotent.
+presence query for the torrent's v1 infohashes (aria2c `tellActive` plus paged
+`tellWaiting`/`tellStopped`, Transmission `torrent-get` with `hashString`,
+qBittorrent `torrents/info`). If the torrent is already present, the add is
+treated as successful so timeout-after-accept does not trigger failover
+duplicates or endless retries. Presence checks use v1 hash fields only:
+aria2c `infoHash`, Transmission `hashString`, and qBittorrent `hash` /
+`infohash_v1`. Pure v2-only torrents are unsupported and never checked. Trick-
+mode extraction returns all matches from an entry in one pass, keeping
+re-evaluation idempotent.
 
 ### 6. Serial task execution
 
-Tasks run one at a time in the main loop — no spawns, no JoinSet, no
-CancellationToken tree. A simple scheduler computes the next wake time and
-runs all due tasks in order:
+Tasks run one at a time in the main loop — no per-task spawns or JoinSet;
+a CancellationToken is used only for watcher/shutdown orchestration. A simple
+scheduler computes the next wake time and runs all due tasks in order:
 
 ```
 next_due = min(task.next_run for all tasks)
@@ -237,12 +242,12 @@ Empty/blank keyword groups in include or exclude are rejected during validation 
 
 ### 9. Graceful shutdown
 
-Shutdown is handled in the main `tokio::select!` loop. Since tasks run serially,
-Ctrl+C and (on Unix) SIGTERM are processed between executions. The shutdown
-future is created once and pinned outside the loop so repeated select iterations
-do not re-register signal handlers.
-
-Signal handlers are installed before startup work and the initial task execution, so Ctrl+C/SIGTERM during startup still triggers graceful shutdown; the shutdown token is checked between due tasks as well as in the scheduler `select!`.
+Shutdown is handled with a `CancellationToken` cancelled by a spawned signal
+listener task. Since tasks run serially, Ctrl+C and (on Unix) SIGTERM are
+processed between executions. The Unix signal streams are registered
+synchronously before startup work and the initial task execution, so signals
+during startup still trigger graceful shutdown; the shutdown token is checked
+between due tasks as well as in the scheduler `tokio::select!`.
 
 Shutdown sequence:
 1. Cancel file watcher token, join watcher handle
@@ -255,7 +260,7 @@ Transmission requires a session-id header. On 409 Conflict, the response contain
 
 ### 11. qBittorrent SID cookie authentication
 
-qBittorrent uses cookie-based session authentication: `POST /api/v2/auth/login` returns a `SID` cookie. The client caches this cookie and attaches it to subsequent requests. On 403 Forbidden (expired session or already-logged-in IP), the client clears the cached SID and re-authenticates. Login/add responses check qBittorrent's `"Fails."` body text in addition to HTTP status; cleanup retries once after re-authenticating on 403. Cleanup identifies completed torrents by state suffix (`"UP"` or `"uploading"`) or `progress >= 1.0`.
+qBittorrent uses cookie-based session authentication: `POST /api/v2/auth/login` returns a `SID` cookie. The client caches this cookie and attaches it to subsequent requests. On 403 Forbidden (expired session or already-logged-in IP), the client clears the cached SID and re-authenticates. Login/add responses check qBittorrent's `"Fails."` body text in addition to HTTP status; cleanup retries once after re-authenticating on 403. Cleanup removes only paused/stopped completed torrents (`pausedUP`/`stoppedUP`, or paused/stopped with `progress >= 1.0`), keeping actively seeding torrents; when `downloadDir` is configured, cleanup is scoped to that save path. aria2c cleanup with a configured `downloadDir` collects matching stopped GIDs across all pages before deleting them, avoiding pagination shifts during deletion.
 
 ### 12. SSRF protection for feed/torrent downloads
 
@@ -270,9 +275,15 @@ Downloader RPC clients are separate, bypass environment proxies (`.no_proxy()`),
 
 ### 13. Log URL redaction and feed failure classification
 
-Feed/torrent URLs and magnet URIs are redacted before logging: query strings and fragments become `<redacted>`, opaque path segments (long IDs/hashes/tokens) become `<redacted>` while route names and filenames with extensions are kept, and magnet links keep only `xt=` hashes, dropping tracker/passkey parameters. Redirect targets and `reqwest` errors are logged without raw URLs (`without_url`/`redact_url`).
+Feed/torrent URLs and magnet URIs are redacted structurally before logging; the code does not try to guess which path segments look like tokens:
 
-Feed and `.torrent` HTTP 4xx responses (except 408/429), oversized bodies, malformed `.torrent` content, SSRF-blocked targets (including DNS-resolver and redirect rejections) are classified as permanent failures for the current cycle, so the task does not sleep and retry them three times; malformed `.torrent` entries are recorded as `permanent` and retried only after the 30-day marker expiry or a config reload. Network errors, 5xx, 408/429 and feed parse errors remain retryable on the next interval. With multiple feeds, retries within the cycle target only the retryably failed feed(s); healthy feeds are not re-fetched.
+- HTTP(S) logs keep only scheme, host and port; a non-root path becomes `/<redacted>`, query becomes `?<redacted>`, fragment becomes `#<redacted>`, and userinfo is omitted.
+- Magnet links are logged as `magnet:<redacted>`; other schemes as `<scheme>:<redacted>`; invalid URLs as `<invalid-url>`.
+- Redirect targets use the same `redact_url` function, and `reqwest` errors are logged after `.without_url()`.
+
+Limitations: scheme/host/port remain visible (hostnames themselves may be sensitive); downloader RPC endpoint URLs from local config are outside this redaction; and redaction covers this daemon's tracing logs for feed/torrent URLs only—not upstream proxies, downloader logs, or raw config/cache files on disk. Forks with different logging exposure can adjust `ssrf::redact_url`.
+
+Feed and `.torrent` HTTP 4xx responses (except 408/429), oversized bodies and SSRF-blocked targets (including DNS-resolver and redirect rejections) are classified as permanent failures for the current cycle, so the task does not sleep and retry them three times. Malformed `.torrent` content is treated as retryable (it is often a temporary HTML error/challenge page), along with network errors, 5xx, 408/429 and feed parse errors, which retry on the next interval. With multiple feeds, retries within the cycle target only the retryably failed feed(s); healthy feeds are not re-fetched.
 
 Cache entries whose GUID scrolls out of the current feed snapshot are retained (not pruned per fetch), so temporarily empty/truncated feeds or rolling-window feeds do not cause duplicate downloads when old entries reappear. `added`/`skipped` markers are retained; `permanent` markers expire 30 days after they were last written.
 
@@ -290,7 +301,7 @@ Cache entries whose GUID scrolls out of the current feed snapshot are retained (
 | `notify` | File system watcher for config hot-reload |
 | `libc` (Unix) | `flock` instance lock for cache file |
 | `anyhow` | Ergonomic error handling for binary |
-| `sha1` + `hex` | Torrent info-hash computation |
+| `sha1` + `hex` | v1 torrent info-hash computation/encoding |
 | `url` | URL parsing for magnet links |
 | `regex` | Extracter pattern matching |
 | `tracing` + `tracing-subscriber` | Structured logging with env-filter |

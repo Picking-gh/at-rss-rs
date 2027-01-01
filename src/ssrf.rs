@@ -91,54 +91,12 @@ pub fn redirect_policy() -> redirect::Policy {
     })
 }
 
-fn has_safe_extension(segment: &str) -> bool {
-    let lower = segment.to_ascii_lowercase();
-    [
-        ".torrent", ".xml", ".rss", ".atom", ".json", ".html", ".htm", ".txt", ".nfo", ".jpg",
-        ".jpeg", ".png", ".gif", ".webp", ".zip", ".mp4", ".mkv", ".avi",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
-}
-
-/// True for path segments that likely contain opaque tokens (long IDs, hex
-/// hashes, JWTs, API keys) rather than human-readable route names/filenames.
-fn is_opaque_path_segment(segment: &str) -> bool {
-    if segment.is_empty() || segment == "." || segment == ".." {
-        return false;
-    }
-    // Preserve recognizable filenames (e.g. Show.S01E01.1080p.torrent).
-    if has_safe_extension(segment) {
-        return false;
-    }
-    if !segment
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '~' | '.'))
-    {
-        return false;
-    }
-    let has_alpha = segment.chars().any(|c| c.is_ascii_alphabetic());
-    let has_digit = segment.chars().any(|c| c.is_ascii_digit());
-    segment.len() >= 16
-        || (segment.len() >= 8 && !has_alpha)
-        || (segment.len() >= 12 && has_alpha && has_digit)
-}
-
-fn redact_path(path: &str) -> String {
-    path.split('/')
-        .map(|segment| {
-            if is_opaque_path_segment(segment) {
-                "<redacted>"
-            } else {
-                segment
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-/// Redact query strings, fragments, opaque path tokens and tracker/extra magnet
-/// parameters before logging.
+/// Redact URLs before logging.
+///
+/// This is intentionally a strict structural redaction, not a heuristic token
+/// detector: HTTP(S) URLs keep only scheme, host and port, and replace any
+/// non-root path, query string and fragment with `<redacted>`. Userinfo is
+/// never included. Magnet URIs are reduced to `magnet:<redacted>`.
 pub fn redact_url(url_str: &str) -> String {
     let Ok(parsed) = url::Url::parse(url_str) else {
         return "<invalid-url>".into();
@@ -150,7 +108,11 @@ pub fn redact_url(url_str: &str) -> String {
             if let Some(port) = parsed.port() {
                 out.push_str(&format!(":{port}"));
             }
-            out.push_str(&redact_path(parsed.path()));
+            if parsed.path().is_empty() || parsed.path() == "/" {
+                out.push('/');
+            } else {
+                out.push_str("/<redacted>");
+            }
             if parsed.query().is_some() {
                 out.push_str("?<redacted>");
             }
@@ -159,18 +121,7 @@ pub fn redact_url(url_str: &str) -> String {
             }
             out
         }
-        "magnet" => {
-            let xt: Vec<String> = parsed
-                .query_pairs()
-                .filter(|(key, _)| key.eq_ignore_ascii_case("xt"))
-                .map(|(key, value)| format!("{key}={value}"))
-                .collect();
-            if xt.is_empty() {
-                "magnet:<redacted>".into()
-            } else {
-                format!("magnet:?{}", xt.join("&"))
-            }
-        }
+        "magnet" => "magnet:<redacted>".into(),
         other => format!("{other}:<redacted>"),
     }
 }
@@ -333,31 +284,37 @@ mod tests {
     fn redacts_sensitive_url_parts() {
         assert_eq!(
             redact_url("https://example.com/rss/path?token=secret#frag"),
-            "https://example.com/rss/path?<redacted>#<redacted>"
+            "https://example.com/<redacted>?<redacted>#<redacted>"
         );
         assert_eq!(
             redact_url("https://user:pass@example.com:8443/a.torrent?k=v"),
-            "https://example.com:8443/a.torrent?<redacted>"
+            "https://example.com:8443/<redacted>?<redacted>"
         );
         assert_eq!(
             redact_url(
                 "magnet:?xt=urn:btih:abc&tr=http%3A%2F%2Ftracker%3Fpasskey%3Dsecret&dn=name"
             ),
-            "magnet:?xt=urn:btih:abc"
+            "magnet:<redacted>"
         );
         assert_eq!(redact_url("not a url"), "<invalid-url>");
+        assert_eq!(redact_url("https://example.com/"), "https://example.com/");
         assert_eq!(
             redact_url("https://example.com/rss/0123456789abcdef0123456789abcdef"),
-            "https://example.com/rss/<redacted>"
+            "https://example.com/<redacted>"
         );
         assert_eq!(
             redact_url("https://example.com/files/Show.S01E01.1080p.torrent"),
-            "https://example.com/files/Show.S01E01.1080p.torrent"
+            "https://example.com/<redacted>"
         );
         assert_eq!(
             redact_url("https://example.com/rss/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3In0.sig"),
-            "https://example.com/rss/<redacted>"
+            "https://example.com/<redacted>"
         );
+        assert_eq!(
+            redact_url("https://example.com/zzzzzzzz-zzzzzzzz-zzzzzzzz"),
+            "https://example.com/<redacted>"
+        );
+        assert_eq!(redact_url("ftp://example.com/secret"), "ftp:<redacted>");
     }
 
     struct DenyResolver;

@@ -229,59 +229,32 @@ async fn do_fetch(
 
             match parser.evaluate_entry(entry, &known_hashes) {
                 EntryAction::Candidates(candidates) => {
-                    // Single .torrent entries can reuse identities from an
-                    // earlier successful add to avoid re-downloading the same
-                    // .torrent during reload passes.
+                    // Single .torrent entries can reuse hashes from an earlier
+                    // successful add to avoid re-downloading the same .torrent
+                    // during reload passes.
                     if candidates.len() == 1 {
                         if let EntryCandidate::FetchTorrent(url) = &candidates[0] {
-                            let cached = processed.get(&guid).filter(|cached| {
-                                cached.status == CacheStatus::Added
-                                    && (!cached.hashes.is_empty() || cached.no_hash_key.is_some())
-                            });
-                            if let Some(cached) = cached {
-                                if cached.hashes.is_empty() {
-                                    let key = cached.no_hash_key.clone().unwrap_or_default();
-                                    if known_no_hash.contains(&key) {
-                                        debug!(url = %crate::ssrf::redact_url(url), %key, "v2 torrent identity already known from cache, skipping");
-                                        merge_added_item(
-                                            &mut new_items,
-                                            guid.clone(),
-                                            vec![],
-                                            Some(key),
-                                        );
-                                    } else {
-                                        info!(url = %crate::ssrf::redact_url(url), %key, "using cached v2 torrent identity");
-                                        torrents_to_add.push((
-                                            guid.clone(),
-                                            TorrentItem {
-                                                url: url.clone(),
-                                                info_hashes: vec![],
-                                                no_hash_key: Some(key),
-                                            },
-                                        ));
-                                    }
+                            let cached_hashes = processed
+                                .get(&guid)
+                                .filter(|cached| {
+                                    cached.status == CacheStatus::Added && !cached.hashes.is_empty()
+                                })
+                                .map(|cached| cached.hashes.clone());
+                            if let Some(hashes) = cached_hashes {
+                                let all_known = hashes.iter().all(|h| known_hashes.contains(h));
+                                if all_known {
+                                    debug!(url = %crate::ssrf::redact_url(url), ?hashes, "torrent hash already known from cache, skipping");
+                                    merge_added_item(&mut new_items, guid.clone(), hashes, None);
                                 } else {
-                                    let hashes = cached.hashes.clone();
-                                    let all_known = hashes.iter().all(|h| known_hashes.contains(h));
-                                    if all_known {
-                                        debug!(url = %crate::ssrf::redact_url(url), ?hashes, "torrent hash already known from cache, skipping");
-                                        merge_added_item(
-                                            &mut new_items,
-                                            guid.clone(),
-                                            hashes,
-                                            None,
-                                        );
-                                    } else {
-                                        info!(url = %crate::ssrf::redact_url(url), ?hashes, "using cached torrent hash");
-                                        torrents_to_add.push((
-                                            guid.clone(),
-                                            TorrentItem {
-                                                url: url.clone(),
-                                                info_hashes: hashes,
-                                                no_hash_key: None,
-                                            },
-                                        ));
-                                    }
+                                    info!(url = %crate::ssrf::redact_url(url), ?hashes, "using cached torrent hash");
+                                    torrents_to_add.push((
+                                        guid.clone(),
+                                        TorrentItem {
+                                            url: url.clone(),
+                                            info_hashes: hashes,
+                                            no_hash_key: None,
+                                        },
+                                    ));
                                 }
                                 continue 'entries;
                             }
@@ -289,6 +262,7 @@ async fn do_fetch(
                     }
 
                     let mut permanent_candidate = false;
+                    let mut unsupported_v2_candidate = false;
                     let mut transient_failure = false;
                     for candidate in candidates {
                         match candidate {
@@ -326,10 +300,7 @@ async fn do_fetch(
                             EntryCandidate::FetchTorrent(url) => {
                                 let cached_url = { cache.lock().await.get_torrent_hashes(&url) };
                                 let downloaded = match cached_url {
-                                    Some(cached) => TorrentDownload::Found {
-                                        info_hashes: cached.info_hashes,
-                                        no_hash_key: cached.no_hash_key,
-                                    },
+                                    Some(hashes) => TorrentDownload::Found(hashes),
                                     None => {
                                         let result = feed::download_torrent(
                                             http_client,
@@ -337,77 +308,43 @@ async fn do_fetch(
                                             task.allow_private_network,
                                         )
                                         .await;
-                                        if let TorrentDownload::Found {
-                                            ref info_hashes,
-                                            ref no_hash_key,
-                                        } = result
-                                        {
-                                            if !info_hashes.is_empty() || no_hash_key.is_some() {
-                                                cache.lock().await.record_torrent_hashes(
-                                                    &url,
-                                                    info_hashes,
-                                                    no_hash_key.as_deref(),
-                                                );
+                                        if let TorrentDownload::Found(ref hashes) = result {
+                                            if !hashes.is_empty() {
+                                                cache
+                                                    .lock()
+                                                    .await
+                                                    .record_torrent_hashes(&url, hashes);
                                             }
                                         }
                                         result
                                     }
                                 };
                                 match downloaded {
-                                    TorrentDownload::Found {
-                                        info_hashes,
-                                        no_hash_key,
-                                    } => {
-                                        if info_hashes.is_empty() {
-                                            match no_hash_key {
-                                                Some(key) if known_no_hash.contains(&key) => {
-                                                    debug!(url = %crate::ssrf::redact_url(&url), %key, "v2 torrent identity already known, skipping");
-                                                    merge_added_item(
-                                                        &mut new_items,
-                                                        guid.clone(),
-                                                        vec![],
-                                                        Some(key),
-                                                    );
-                                                }
-                                                Some(key) => {
-                                                    debug!(url = %crate::ssrf::redact_url(&url), %key, "found v2-only torrent");
-                                                    torrents_to_add.push((
-                                                        guid.clone(),
-                                                        TorrentItem {
-                                                            url,
-                                                            info_hashes: vec![],
-                                                            no_hash_key: Some(key),
-                                                        },
-                                                    ));
-                                                }
-                                                None => {
-                                                    permanent_candidate = true;
-                                                }
-                                            }
+                                    TorrentDownload::Found(info_hashes) => {
+                                        let all_known =
+                                            info_hashes.iter().all(|h| known_hashes.contains(h));
+                                        if all_known {
+                                            debug!(url = %crate::ssrf::redact_url(&url), ?info_hashes, "torrent hash already known, skipping");
+                                            merge_added_item(
+                                                &mut new_items,
+                                                guid.clone(),
+                                                info_hashes,
+                                                None,
+                                            );
                                         } else {
-                                            let all_known = info_hashes
-                                                .iter()
-                                                .all(|h| known_hashes.contains(h));
-                                            if all_known {
-                                                debug!(url = %crate::ssrf::redact_url(&url), ?info_hashes, "torrent hash already known, skipping");
-                                                merge_added_item(
-                                                    &mut new_items,
-                                                    guid.clone(),
+                                            debug!(url = %crate::ssrf::redact_url(&url), ?info_hashes, "found torrent");
+                                            torrents_to_add.push((
+                                                guid.clone(),
+                                                TorrentItem {
+                                                    url,
                                                     info_hashes,
-                                                    no_hash_key,
-                                                );
-                                            } else {
-                                                debug!(url = %crate::ssrf::redact_url(&url), ?info_hashes, "found torrent");
-                                                torrents_to_add.push((
-                                                    guid.clone(),
-                                                    TorrentItem {
-                                                        url,
-                                                        info_hashes,
-                                                        no_hash_key,
-                                                    },
-                                                ));
-                                            }
+                                                    no_hash_key: None,
+                                                },
+                                            ));
                                         }
+                                    }
+                                    TorrentDownload::UnsupportedV2Only => {
+                                        unsupported_v2_candidate = true;
                                     }
                                     TorrentDownload::Permanent => {
                                         permanent_candidate = true;
@@ -423,6 +360,11 @@ async fn do_fetch(
                     }
                     if permanent_candidate && !transient_failure && !new_items.contains_key(&guid) {
                         new_items.insert(guid, CacheItem::permanent());
+                    } else if unsupported_v2_candidate
+                        && !transient_failure
+                        && !new_items.contains_key(&guid)
+                    {
+                        new_items.insert(guid, CacheItem::skipped());
                     }
                 }
                 EntryAction::Skip(hashes) => {
@@ -445,7 +387,12 @@ async fn do_fetch(
                 && torrent.info_hashes.iter().all(|h| known_hashes.contains(h))
             {
                 debug!(%guid, "torrent already added earlier in this batch, skipping");
-                merge_added_item(&mut new_items, guid, torrent.info_hashes, None);
+                merge_added_item(
+                    &mut new_items,
+                    guid,
+                    torrent.info_hashes,
+                    torrent.no_hash_key,
+                );
                 continue;
             }
             if torrent.info_hashes.is_empty() {

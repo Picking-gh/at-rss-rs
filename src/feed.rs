@@ -15,7 +15,7 @@ pub struct TorrentItem {
     pub url: String,
     pub info_hashes: Vec<String>,
     /// Canonical magnet identity key used for global dedup when the magnet has
-    /// no btih infohash (e.g. v2-only `urn:btmh` magnets). `None` otherwise.
+    /// no btih infohash. `None` otherwise.
     pub no_hash_key: Option<String>,
 }
 
@@ -353,6 +353,10 @@ impl FeedParser {
         if url.starts_with("magnet:") {
             let hashes = parse_magnet_url(url);
             if hashes.is_empty() {
+                if magnet_has_btmh_xt(url) {
+                    warn!(magnet = %crate::ssrf::redact_url(url), "v2-only magnet is unsupported, skipping");
+                    return UrlResult::Skip;
+                }
                 let no_hash_key = magnet_identity_key(url);
                 debug!(?no_hash_key, "found magnet (no infohash)");
                 return UrlResult::Torrent(TorrentItem {
@@ -402,18 +406,17 @@ const MAX_TORRENT_SIZE: usize = 10 << 20;
 
 /// Outcome of downloading and parsing a .torrent file.
 pub enum TorrentDownload {
-    /// Parsed successfully; either v1 info-hashes or a v2-only identity key.
-    Found {
-        info_hashes: Vec<String>,
-        no_hash_key: Option<String>,
-    },
-    /// Permanent failure for this URL/entry (4xx, oversized, malformed, SSRF).
+    /// Parsed successfully; contains the v1 SHA1 info-hash.
+    Found(Vec<String>),
+    /// Pure BitTorrent v2 torrent (`meta version` >= 2 without v1 `pieces`).
+    UnsupportedV2Only,
+    /// Permanent failure for this URL/entry (4xx, oversized, SSRF-blocked).
     Permanent,
     /// Transient failure; caller may retry on the next poll.
     Retryable,
 }
 
-/// Download a .torrent file from `url`, extract its v1 info-hash or v2 identity.
+/// Download a .torrent file from `url`, extract its v1 info-hash. Pure v2-only torrents are reported as unsupported.
 /// Uses the provided `client` for connection reuse.
 pub async fn download_torrent(
     client: &reqwest::Client,
@@ -464,16 +467,17 @@ pub async fn download_torrent(
         }
     };
     match crate::bencode::extract_info(&bytes) {
-        Some(info) => TorrentDownload::Found {
-            info_hashes: info.info_hashes,
-            no_hash_key: info.no_hash_key,
-        },
+        Some(crate::bencode::TorrentInfo::V1Hash(hash)) => TorrentDownload::Found(vec![hash]),
+        Some(crate::bencode::TorrentInfo::V2OnlyUnsupported) => {
+            warn!(url = %crate::ssrf::redact_url(url), "v2-only torrent is unsupported, skipping");
+            TorrentDownload::UnsupportedV2Only
+        }
         None => {
-            warn!(url = %crate::ssrf::redact_url(url), "torrent file is malformed, marking permanent");
-            // Treat malformed content as a permanent failure for this entry:
-            // the cached marker expires after 30 days (or on reload), so a
-            // temporary bad response does not cause an HTTP request every poll.
-            TorrentDownload::Permanent
+            // Malformed content can be a temporary HTML error/challenge page;
+            // keep it retryable on the next poll instead of caching a 30-day
+            // permanent failure marker.
+            warn!(url = %crate::ssrf::redact_url(url), "torrent file is malformed, will retry");
+            TorrentDownload::Retryable
         }
     }
 }
@@ -532,6 +536,18 @@ fn extract_infohash_from_url(url_str: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn magnet_has_btmh_xt(uri: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return false;
+    };
+    const PREFIX: &[u8] = b"urn:btmh:";
+    parsed.query_pairs().any(|(key, value)| {
+        key == "xt"
+            && value.len() >= PREFIX.len()
+            && value.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+    })
 }
 
 /// Canonical identity for a magnet without a parseable btih: sorted `xt`
@@ -771,13 +787,32 @@ mod tests {
     }
 
     #[test]
+    fn v2_only_magnet_is_skipped() {
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let xml = format!(
+            r#"<rss version="2.0"><channel><title>t</title><item><title>e</title><guid>g</guid><link>magnet:?xt=urn:btmh:1220{hash}</link></item></channel></rss>"#
+        );
+        let feed = feed_rs::parser::parse(xml.as_bytes()).unwrap();
+        let entry = &feed.entries[0];
+        let parser = FeedParser {
+            items: vec![],
+            filter: None,
+            extracter: None,
+        };
+        match parser.evaluate_entry(entry, &HashSet::new()) {
+            EntryAction::Skip(hashes) => assert!(hashes.is_empty()),
+            EntryAction::Candidates(_) => panic!("v2-only magnet should be skipped"),
+        }
+    }
+
+    #[test]
     fn magnet_identity_key_is_canonical_across_param_order_and_trackers() {
-        let a = "magnet:?xt=urn:btmh:1220abcd&tr=http%3A%2F%2Fa";
-        let b = "magnet:?tr=http%3A%2F%2Fb&xt=urn:btmh:1220abcd";
+        let a = "magnet:?xt=urn:ed2k:abcd&tr=http%3A%2F%2Fa";
+        let b = "magnet:?tr=http%3A%2F%2Fb&xt=urn:ed2k:abcd";
         assert_eq!(magnet_identity_key(a), magnet_identity_key(b));
 
-        let c = "magnet:?xt=urn:btmh:1220abcd&xt=urn:btmh:1220ef01";
-        let d = "magnet:?xt=urn:btmh:1220ef01&xt=urn:btmh:1220abcd";
+        let c = "magnet:?xt=urn:ed2k:abcd&xt=urn:ed2k:ef01";
+        let d = "magnet:?xt=urn:ed2k:ef01&xt=urn:ed2k:abcd";
         assert_eq!(magnet_identity_key(c), magnet_identity_key(d));
         assert_ne!(magnet_identity_key(a), magnet_identity_key(c));
     }

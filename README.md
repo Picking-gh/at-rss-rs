@@ -13,12 +13,13 @@ the Go version — static binary, zero runtime dependencies, ~5 MB.
 - Character-level traditional → simplified Chinese conversion for anime feeds
 - Serial task execution with shared HTTP connection pool for minimal resource usage
 - Persistent cache to avoid duplicate downloads
-- Automatic cleanup of completed/stopped downloads
+- Automatic cleanup of completed/stopped downloads (scoped to `downloadDir` when configured)
+- BitTorrent v1/hybrid SHA1 infohash extraction; pure v2-only torrents and magnets are unsupported and skipped
 - Hot-reload: edit the YAML config, the daemon picks it up without restart
 - Web UI with REST API for managing tasks, including per-task undo of unsaved changes
 - Bearer-token authentication for API
 - SSRF protection: feed/torrent URLs must resolve to public addresses; private/loopback/link-local targets and redirects are blocked
-- Log redaction: feed/torrent URLs omit query strings, fragments and opaque path tokens
+- Log redaction: logged HTTP(S) URLs keep only scheme/host/port; paths, queries, fragments and userinfo are redacted
 - Fully config-compatible with the Go version
 
 ## Installation
@@ -116,6 +117,40 @@ enclosure path and is independent of `extracter`. If a feed's unrelated query
 token happens to match that shape, avoid relying on the automatic enclosure
 path for that feed or adjust the task/feed configuration accordingly.
 
+### BitTorrent v2 support
+
+qat-rss only handles BitTorrent v1 identities. Hybrid `.torrent` files that
+contain a v1 `pieces` field are handled through their v1 SHA1 info-hash. Pure
+v2-only `.torrent` files (`meta version >= 2` without v1 `pieces`) and magnet
+links whose `xt` contains only `urn:btmh:` (no parseable `urn:btih:`) are
+treated as unsupported and skipped (cached as skipped entries so normal polls do
+not retry them). qat-rss does not compute or match v2
+SHA-256 identities, and downloader presence checks only compare v1 hash fields
+(`infoHash` for aria2c, `hashString` for Transmission, `hash` / `infohash_v1`
+for qBittorrent).
+
+### Log redaction
+
+Untrusted feed/torrent URLs and magnet URIs are logged with strict structural
+redaction instead of guessing which path segments look sensitive:
+
+- HTTP(S): scheme, host and port are kept; a non-root path becomes `/<redacted>`,
+  query becomes `?<redacted>`, fragment becomes `#<redacted>`, and userinfo is
+  omitted.
+- Magnet links are logged as `magnet:<redacted>`.
+- Other schemes are logged as `<scheme>:<redacted>`; unparseable URLs as
+  `<invalid-url>`.
+- `reqwest` errors are logged with their URL removed (`without_url()`).
+
+Limitations: scheme, host and port remain visible, and hostnames can themselves
+contain sensitive information. Downloader RPC endpoint URLs come from local
+configuration and are not passed through this redaction. This redaction applies
+only to this daemon's tracing logs for feed/torrent URLs; raw URLs still exist in
+configuration/cache files, and upstream proxies or downloader-side logs are
+outside its control. It is a reasonable default for a public repository, not a
+guarantee that every possible leak is covered. Forks with different logging
+exposure can change `ssrf::redact_url`.
+
 ## Running
 
 ```bash
@@ -175,8 +210,9 @@ cycle without restart.
 Processed feed items are tracked in `~/.cache/qat-rss-rs.cache` (overridable
 with `--cache-path`; `XDG_CACHE_HOME` is respected). The cache keeps per-GUID
 state together with a global seen-infohash set and a separate global identity
-set for magnets without a parseable btih; legacy v2 text and JSON cache files are
-migrated automatically when present. Cache keys are the exact configured feed URL
+set for magnet links without a parseable btih (opaque canonical `xt`/URI
+identity; pure v2-only torrents and magnets are not supported). Legacy cache
+format v2 text and JSON files are migrated automatically when present. Cache keys are the exact configured feed URL
 and entry GUID; rotating feed URL tokens or non-stable GUIDs only affect per-GUID
 state (seen infohashes still deduplicate globally), so prefer stable feed URLs and
 GUIDs. The daemon locks a sibling `.lock` file on startup and refuses to start if

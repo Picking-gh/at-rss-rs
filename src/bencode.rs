@@ -1,4 +1,3 @@
-use ring::digest;
 use sha1::{Digest, Sha1};
 
 /// Maximum allowed bencode nesting depth.
@@ -7,38 +6,34 @@ use sha1::{Digest, Sha1};
 /// prevents a malicious `.torrent` from causing a stack overflow.
 const MAX_DEPTH: usize = 64;
 
-/// Identities extracted from a torrent's `info` dictionary.
-pub(super) struct ExtractedInfo {
-    /// v1 BitTorrent info-hashes (SHA1 of `info`). Empty for v2-only torrents.
-    pub info_hashes: Vec<String>,
-    /// Canonical identity key for torrents without a v1 btih (v2-only).
-    pub no_hash_key: Option<String>,
+/// Result of inspecting a torrent's `info` dictionary.
+pub(super) enum TorrentInfo {
+    /// v1 SHA1 info-hash of the `info` dictionary (also used for hybrid
+    /// torrents that retain a v1 `pieces` field).
+    V1Hash(String),
+    /// Pure BitTorrent v2 torrent: `meta version` >= 2 with no v1 `pieces`.
+    V2OnlyUnsupported,
 }
 
-/// Extract torrent identities from a .torrent file's bencoded data.
-/// Returns `None` if the data is not a valid torrent file.
-pub(super) fn extract_info(data: &[u8]) -> Option<ExtractedInfo> {
+/// Extract a v1 info-hash from a .torrent file's bencoded data.
+/// Returns `None` if the data is not a valid torrent file; pure v2-only
+/// torrents are returned as `V2OnlyUnsupported` instead of being hashed.
+pub(super) fn extract_info(data: &[u8]) -> Option<TorrentInfo> {
     let (start, end) = find_info_range(data)?;
     let info_bytes = data.get(start..end)?;
-    if info_dict_is_v2_only(data, start, end) {
-        let digest = digest::digest(&digest::SHA256, info_bytes);
-        return Some(ExtractedInfo {
-            info_hashes: Vec::new(),
-            no_hash_key: Some(format!("v2:{}", hex::encode(digest.as_ref()))),
-        });
+    let (has_pieces, has_v2) = info_dict_formats(data, start, end);
+    if has_v2 && !has_pieces {
+        return Some(TorrentInfo::V2OnlyUnsupported);
     }
     let mut hasher = Sha1::new();
     hasher.update(info_bytes);
-    Some(ExtractedInfo {
-        info_hashes: vec![hex::encode(hasher.finalize())],
-        no_hash_key: None,
-    })
+    Some(TorrentInfo::V1Hash(hex::encode(hasher.finalize())))
 }
 
-/// True when the info dictionary represents a BitTorrent v2-only torrent:
-/// `meta version` >= 2 and no v1 `pieces` field. Hybrid torrents keep both
-/// `pieces` and `meta version`, so their v1 SHA1 info-hash remains valid.
-fn info_dict_is_v2_only(data: &[u8], start: usize, end: usize) -> bool {
+/// Returns `(has_pieces, has_v2_meta_version)` for the `info` dictionary.
+/// Pure v2-only torrents have `meta version` >= 2 and no `pieces`; hybrid
+/// torrents have both and are handled through their v1 SHA1 info-hash.
+fn info_dict_formats(data: &[u8], start: usize, end: usize) -> (bool, bool) {
     let mut pos = start + 1;
     let mut has_pieces = false;
     let mut meta_version = None;
@@ -47,17 +42,17 @@ fn info_dict_is_v2_only(data: &[u8], start: usize, end: usize) -> bool {
             break;
         }
         let Some((key, key_end)) = read_bstr(data, pos) else {
-            return false;
+            return (has_pieces, meta_version.is_some_and(|v| v >= 2));
         };
         if key_end <= pos {
-            return false;
+            return (has_pieces, meta_version.is_some_and(|v| v >= 2));
         }
         pos = key_end;
         let Some((_, value_end)) = skip_bvalue(data, pos, 1) else {
-            return false;
+            return (has_pieces, meta_version.is_some_and(|v| v >= 2));
         };
         if value_end <= pos || value_end > end {
-            return false;
+            return (has_pieces, meta_version.is_some_and(|v| v >= 2));
         }
         if key == b"pieces" {
             has_pieces = true;
@@ -66,7 +61,7 @@ fn info_dict_is_v2_only(data: &[u8], start: usize, end: usize) -> bool {
         }
         pos = value_end;
     }
-    !has_pieces && meta_version.is_some_and(|v| v >= 2)
+    (has_pieces, meta_version.is_some_and(|v| v >= 2))
 }
 
 fn parse_bencode_int(data: &[u8], start: usize) -> Option<i64> {
@@ -218,37 +213,38 @@ mod tests {
         torrent.extend_from_slice(info);
         torrent.push(b'e');
 
-        let extracted = extract_info(&torrent).expect("valid torrent");
-        assert_eq!(extracted.info_hashes, vec![sha1_hex(info)]);
-        assert!(extracted.no_hash_key.is_none());
+        match extract_info(&torrent).expect("valid torrent") {
+            TorrentInfo::V1Hash(hash) => assert_eq!(hash, sha1_hex(info)),
+            TorrentInfo::V2OnlyUnsupported => panic!("v1 torrent marked v2-only"),
+        }
     }
 
     #[test]
-    fn extracts_v2_identity_for_v2_only_torrent() {
+    fn marks_v2_only_torrent_unsupported() {
         let info = b"d12:meta versioni2e4:name1:ae";
         let mut torrent = Vec::new();
         torrent.extend_from_slice(b"d4:info");
         torrent.extend_from_slice(info);
         torrent.push(b'e');
 
-        let extracted = extract_info(&torrent).expect("valid v2 torrent");
-        assert!(extracted.info_hashes.is_empty());
-        let key = extracted.no_hash_key.expect("v2 identity key");
-        assert!(key.starts_with("v2:"));
-        assert_eq!(key.len(), 3 + 64);
+        assert!(matches!(
+            extract_info(&torrent),
+            Some(TorrentInfo::V2OnlyUnsupported)
+        ));
     }
 
     #[test]
-    fn hybrid_torrent_keeps_v1_info_hash() {
+    fn hybrid_torrent_uses_v1_info_hash() {
         let info = b"d12:meta versioni2e6:pieces1:ae";
         let mut torrent = Vec::new();
         torrent.extend_from_slice(b"d4:info");
         torrent.extend_from_slice(info);
         torrent.push(b'e');
 
-        let extracted = extract_info(&torrent).expect("valid hybrid torrent");
-        assert_eq!(extracted.info_hashes, vec![sha1_hex(info)]);
-        assert!(extracted.no_hash_key.is_none());
+        match extract_info(&torrent).expect("valid hybrid torrent") {
+            TorrentInfo::V1Hash(hash) => assert_eq!(hash, sha1_hex(info)),
+            TorrentInfo::V2OnlyUnsupported => panic!("hybrid torrent marked v2-only"),
+        }
     }
 
     #[test]
