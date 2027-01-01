@@ -194,7 +194,13 @@ pub fn load_config(path: &Path, cli_interval_min: u64) -> anyhow::Result<Vec<Par
     let yaml = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("failed to read config {}: {}", path.display(), e))?;
 
-    let raw: Config = serde_yaml::from_str(&yaml)
+    if yaml.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Parse the top-level map as raw values first so a structural/type error
+    // in one task does not prevent the remaining valid tasks from loading.
+    let raw: indexmap::IndexMap<String, serde_yaml::Value> = serde_yaml::from_str(&yaml)
         .map_err(|e| anyhow::anyhow!("failed to parse config: {}", e))?;
 
     if raw.is_empty() {
@@ -202,7 +208,14 @@ pub fn load_config(path: &Path, cli_interval_min: u64) -> anyhow::Result<Vec<Par
     }
 
     let mut tasks = Vec::with_capacity(raw.len());
-    for (name, tc) in raw {
+    for (name, value) in raw {
+        let tc: TaskConfig = match serde_yaml::from_value(value) {
+            Ok(tc) => tc,
+            Err(e) => {
+                error!(task = %name, %e, "skipping structurally invalid task in config");
+                continue;
+            }
+        };
         match parse_task(name.clone(), tc, cli_interval_min) {
             Ok(parsed) => tasks.push(parsed),
             Err(e) => {
@@ -295,6 +308,20 @@ fn parse_downloader(dl: &DownloaderConfig) -> anyhow::Result<ParsedDownloader> {
             "transmission" => DEFAULT_TRANSMISSION_HOST,
             _ => DEFAULT_ARIA2C_HOST,
         });
+    if host.contains('/')
+        || host.contains('?')
+        || host.contains('#')
+        || host.contains('@')
+        || host.chars().any(|c| c.is_whitespace())
+    {
+        anyhow::bail!("invalid downloader host: {:?}", host);
+    }
+    // URL authority requires IPv6 literals to be bracketed.
+    let host_url = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
 
     let port = dl.port.unwrap_or(match rpc_type.as_str() {
         "qbittorrent" => DEFAULT_QBITTORRENT_PORT,
@@ -323,7 +350,7 @@ fn parse_downloader(dl: &DownloaderConfig) -> anyhow::Result<ParsedDownloader> {
     } else {
         "http"
     };
-    let rpc_url = format!("{scheme}://{host}:{port}{rpc_path}");
+    let rpc_url = format!("{scheme}://{host_url}:{port}{rpc_path}");
 
     Ok(ParsedDownloader {
         rpc_type,
@@ -338,11 +365,26 @@ fn parse_downloader(dl: &DownloaderConfig) -> anyhow::Result<ParsedDownloader> {
 
 // ── YAML read/write with lock ───────────────────────────────────────
 
-/// Read raw YAML config into a `Config` map.
+/// Read raw YAML config into a `Config` map, skipping structurally invalid
+/// tasks so one bad task does not break the API for valid tasks.
 pub fn read_config_raw(path: &Path) -> anyhow::Result<Config> {
     let yaml = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("failed to read config: {}", e))?;
-    serde_yaml::from_str(&yaml).map_err(|e| anyhow::anyhow!("failed to parse config: {}", e))
+    if yaml.trim().is_empty() {
+        return Ok(Config::new());
+    }
+    let raw: indexmap::IndexMap<String, serde_yaml::Value> = serde_yaml::from_str(&yaml)
+        .map_err(|e| anyhow::anyhow!("failed to parse config: {}", e))?;
+    let mut config = Config::new();
+    for (name, value) in raw {
+        match serde_yaml::from_value(value) {
+            Ok(tc) => {
+                config.insert(name, tc);
+            }
+            Err(e) => error!(task = %name, %e, "skipping structurally invalid task in config"),
+        }
+    }
+    Ok(config)
 }
 
 fn parse_filter(filter: &FilterConfig) -> anyhow::Result<ParsedFilterConfig> {
@@ -523,6 +565,60 @@ mod tests {
     }
 
     #[test]
+    fn load_config_skips_structurally_invalid_task() {
+        let path = std::env::temp_dir().join(format!(
+            "qat-rss-config-struct-test-{}-{}.conf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let yaml = "good:\n  downloaders:\n  - type: aria2c\n  feeds:\n  - https://example.com/rss.xml\nbad:\n  downloaders: nope\n  feeds: 123\n";
+        std::fs::write(&path, yaml).unwrap();
+        let tasks = load_config(&path, 0).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].name, "good");
+    }
+
+    #[test]
+    fn read_config_raw_skips_structurally_invalid_task() {
+        let path = std::env::temp_dir().join(format!(
+            "qat-rss-config-raw-test-{}-{}.conf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let yaml = "good:\n  downloaders:\n  - type: aria2c\n  feeds:\n  - https://example.com/rss.xml\nbad:\n  downloaders: nope\n";
+        std::fs::write(&path, yaml).unwrap();
+        let cfg = read_config_raw(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(cfg.contains_key("good"));
+        assert!(!cfg.contains_key("bad"));
+    }
+
+    #[test]
+    fn rejects_downloader_host_with_url_components() {
+        let mut tc = base_task();
+        tc.downloaders[0].host = Some("http://evil.example".into());
+        assert!(validate_task_config("bad", &tc).is_err());
+
+        tc.downloaders[0].host = Some("nas.local/path".into());
+        assert!(validate_task_config("bad", &tc).is_err());
+    }
+
+    #[test]
+    fn brackets_ipv6_downloader_host() {
+        let mut tc = base_task();
+        tc.downloaders[0].host = Some("::1".into());
+        let parsed = parse_task("v6".into(), tc, 0).unwrap();
+        assert_eq!(parsed.downloaders[0].rpc_url, "http://[::1]:6800/jsonrpc");
+    }
+
+    #[test]
     fn preserves_task_order_when_serializing() {
         let yaml = "z_task:\n  downloaders:\n  - type: aria2c\n  feeds:\n  - https://example.com/z.xml\na_task:\n  downloaders:\n  - type: aria2c\n  feeds:\n  - https://example.com/a.xml\n";
         let cfg: Config = serde_yaml::from_str(yaml).expect("valid config");
@@ -542,8 +638,14 @@ mod tests {
         assert!(validate_task_config("bad", &tc).is_err());
 
         tc.extracter = Some(ExtracterConfig {
-            tag: "unknown".into(),
+            tag: "title".into(),
             pattern: "abc".into(),
+        });
+        assert!(validate_task_config("ok", &tc).is_ok());
+
+        tc.extracter = Some(ExtracterConfig {
+            tag: "unknown".into(),
+            pattern: "(abc)".into(),
         });
         assert!(validate_task_config("bad", &tc).is_err());
     }

@@ -7,27 +7,108 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tracing::{debug, info, warn};
 
+const CACHE_HEADER_V3: &str = "# qat-rss cache v3";
+const LEGACY_NO_HASH_MARKER: &str = "!added-no-infohash";
+
+/// Per-GUID processing state stored in a feed cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheStatus {
+    /// Successfully sent to a downloader (or its hashes/identity are already known).
+    Added,
+    /// Filtered out or no torrent link found; eligible for re-evaluation on load/reload.
+    Skipped,
+    /// Permanent fetch failure for the current feed entry (e.g. HTTP 4xx/oversized).
+    Permanent,
+}
+
+impl CacheStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Skipped => "skipped",
+            Self::Permanent => "permanent",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "added" => Self::Added,
+            "permanent" => Self::Permanent,
+            _ => Self::Skipped,
+        }
+    }
+}
+
+/// One cached feed entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheItem {
+    pub status: CacheStatus,
+    /// Info-hashes associated with this GUID (informational; global dedup uses
+    /// the cache-level `seen_hashes` set so updating a GUID never forgets old hashes).
+    pub hashes: Vec<String>,
+    /// Canonical magnet identity key for entries without a parseable btih.
+    pub no_hash_key: Option<String>,
+}
+
+impl CacheItem {
+    pub fn added(hashes: Vec<String>, no_hash_key: Option<String>) -> Self {
+        Self {
+            status: CacheStatus::Added,
+            hashes,
+            no_hash_key,
+        }
+    }
+
+    pub fn skipped() -> Self {
+        Self {
+            status: CacheStatus::Skipped,
+            hashes: Vec::new(),
+            no_hash_key: None,
+        }
+    }
+
+    pub fn permanent() -> Self {
+        Self {
+            status: CacheStatus::Permanent,
+            hashes: Vec::new(),
+            no_hash_key: None,
+        }
+    }
+
+    fn is_empty_skip(&self) -> bool {
+        self.status != CacheStatus::Added && self.hashes.is_empty() && self.no_hash_key.is_none()
+    }
+}
+
 /// Data stored for each feed URL.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct FeedCache {
-    /// Map of GUID → info-hashes.
-    pub items: HashMap<String, Vec<String>>,
+    /// Map of GUID → processing state.
+    pub items: HashMap<String, CacheItem>,
     /// When this feed was last updated.
     pub timestamp: u64, // unix seconds
 }
 
 /// Persistent cache of processed feed items.
 ///
-/// Uses a simple line-based text format for human readability and grep-friendliness.
-/// Format: `feed_url\tguid\thash1,hash2,...\ttimestamp_unix`
+/// Text format v3:
+/// - `F\tfeed_url\tguid\tstatus\thash1,hash2,...\tno_hash_key\ttimestamp_unix`
+/// - `H\tinfohash` (global seen infohashes, never forgotten when a GUID changes)
+/// - `N\tno_hash_key` (global cross-feed dedup keys for magnets without btih)
 pub struct Cache {
     data: HashMap<String, FeedCache>,
+    /// Global set of infohashes ever successfully associated with a downloader.
+    seen_hashes: HashSet<String>,
+    /// Global set of canonical no-btih magnet identity keys.
+    seen_no_hash: HashSet<String>,
     file_path: PathBuf,
-    /// Cached set of all known info-hashes (Arc for cheap clones).
+    /// Lazily rebuilt snapshot of `seen_hashes`.
     info_hashes: Arc<HashSet<String>>,
+    /// Lazily rebuilt snapshot of `seen_no_hash`.
+    no_hash_keys: Arc<HashSet<String>>,
     dirty_hashes: Cell<bool>,
     /// True if in-memory data has changed since last disk flush.
     dirty_disk: Cell<bool>,
@@ -62,130 +143,179 @@ impl Cache {
             }
         }
 
-        let (data, migrated) = if file_path.exists() {
-            (load_cache_file(&file_path), false)
+        let loaded = if file_path.exists() {
+            load_cache_file(&file_path)
         } else if let Some(old_at_path) = old_at_path.as_ref().filter(|p| p.exists()) {
-            (load_cache_file(old_at_path), true)
+            let mut loaded = load_cache_file(old_at_path);
+            loaded.needs_rewrite = true;
+            loaded
         } else if let Some(old_json_path) = old_json_paths.iter().find(|p| p.exists()) {
             // Migration: load old JSON format
             info!("migrating from JSON cache to text format");
-            let data = load_json_cache(old_json_path);
+            let loaded = load_json_cache(old_json_path);
             // Don't delete the old JSON file — user may check it
-            (data, true)
+            loaded
         } else {
             debug!("no existing cache found, starting fresh");
-            (HashMap::new(), false)
+            LoadedCache::default()
         };
 
         let cache = Self {
-            data,
+            data: loaded.data,
+            seen_hashes: loaded.seen_hashes,
+            seen_no_hash: loaded.seen_no_hash,
             file_path,
             info_hashes: Arc::new(HashSet::new()),
+            no_hash_keys: Arc::new(HashSet::new()),
             dirty_hashes: Cell::new(true),
-            dirty_disk: Cell::new(migrated),
+            dirty_disk: Cell::new(loaded.needs_rewrite),
         };
         Ok(cache)
     }
 
-    /// Get all cached items for a feed URL (including empty-hash entries which
-    /// indicate previously processed/skipped items).
-    pub fn get(&self, feed_url: &str) -> HashMap<String, Vec<String>> {
+    /// Get all cached items for a feed URL.
+    pub fn get(&self, feed_url: &str) -> HashMap<String, CacheItem> {
         self.data
             .get(feed_url)
             .map(|fc| fc.items.clone())
             .unwrap_or_default()
     }
 
-    /// Store items for a feed URL.
+    /// Store/replace items for a feed URL.
     ///
-    /// If `overwrite` is false, existing entries with non-empty info-hashes
-    /// are preserved.
-    pub fn set(&mut self, feed_url: &str, items: &HashMap<String, Vec<String>>, overwrite: bool) {
+    /// Updating a GUID never removes old hashes from the global seen sets.
+    /// A non-empty skip result does not downgrade an existing `Added` entry.
+    pub fn apply_items(&mut self, feed_url: &str, items: &HashMap<String, CacheItem>) {
         if items.is_empty() {
             return;
         }
-        let entry = self
-            .data
-            .entry(feed_url.to_owned())
-            .or_insert_with(|| FeedCache {
-                items: HashMap::new(),
-                timestamp: now_secs(),
-            });
-        let mut changed = false;
-        for (guid, hashes) in items {
-            let is_new = !entry.items.contains_key(guid);
-            let existing = entry.items.entry(guid.clone()).or_default();
-            if is_new {
-                // A brand-new GUID (even with an empty "skipped" marker) must
-                // mark the cache dirty so the marker is persisted.
-                *existing = hashes.clone();
-                changed = true;
-                continue;
+
+        let mut new_hashes: Vec<String> = Vec::new();
+        let mut new_no_hash_keys: Vec<String> = Vec::new();
+        let mut feed_changed = false;
+
+        {
+            let entry = self
+                .data
+                .entry(feed_url.to_owned())
+                .or_insert_with(|| FeedCache {
+                    items: HashMap::new(),
+                    timestamp: now_secs(),
+                });
+
+            for (guid, item) in items {
+                let existing = entry.items.get(guid);
+                let should_update = match existing {
+                    None => true,
+                    Some(existing) => {
+                        existing != item
+                            && !(item.is_empty_skip() && existing.status == CacheStatus::Added)
+                    }
+                };
+                if !should_update {
+                    continue;
+                }
+                entry.items.insert(guid.clone(), item.clone());
+                feed_changed = true;
+
+                if item.status == CacheStatus::Added {
+                    new_hashes.extend(item.hashes.iter().cloned());
+                    if let Some(key) = &item.no_hash_key {
+                        new_no_hash_keys.push(key.clone());
+                    }
+                }
             }
-            let differs = *existing != *hashes;
-            // Always persist newly discovered non-empty hashes (including when a
-            // GUID's torrent changed). When the incoming value is empty (filtered
-            // or skipped), keep an existing non-empty hash on the first-fetch/
-            // re-evaluation pass so we don't lose global dedup information.
-            let should_update = differs && (!hashes.is_empty() || overwrite || existing.is_empty());
-            if should_update {
-                *existing = hashes.clone();
+
+            if feed_changed {
+                entry.timestamp = now_secs();
+            }
+        }
+
+        if feed_changed {
+            let mut seen_changed = false;
+            for hash in new_hashes {
+                if self.seen_hashes.insert(hash) {
+                    seen_changed = true;
+                }
+            }
+            for key in new_no_hash_keys {
+                if self.seen_no_hash.insert(key) {
+                    seen_changed = true;
+                }
+            }
+            if seen_changed {
+                self.dirty_hashes.set(true);
+            }
+            self.dirty_disk.set(true);
+        }
+    }
+
+    /// Record successfully added hashes/keys globally even if the owning GUID
+    /// is not persisted (e.g. one of several candidates failed transiently).
+    pub fn record_seen_hashes(&mut self, hashes: &[String], no_hash_keys: &[String]) {
+        let mut changed = false;
+        for hash in hashes {
+            if self.seen_hashes.insert(hash.clone()) {
+                changed = true;
+            }
+        }
+        for key in no_hash_keys {
+            if self.seen_no_hash.insert(key.clone()) {
                 changed = true;
             }
         }
         if changed {
-            entry.timestamp = now_secs();
             self.dirty_hashes.set(true);
             self.dirty_disk.set(true);
         }
     }
 
-    /// Remove entries whose GUID is no longer present in the feed.
-    pub fn remove_not_in(&mut self, feed_url: &str, valid_guids: &HashSet<String>) {
-        if let Some(entry) = self.data.get_mut(feed_url) {
-            let before = entry.items.len();
-            entry.items.retain(|guid, _| valid_guids.contains(guid));
-            if entry.items.len() != before {
-                entry.timestamp = now_secs();
-                self.dirty_hashes.set(true);
+    /// Remove one cached item for a feed (e.g. so a transient failure during
+    /// a relaxed/re-evaluation pass is retried on the next normal cycle).
+    /// Previously seen hashes remain in the global seen sets.
+    pub fn remove_item(&mut self, feed_url: &str, guid: &str) {
+        if let Some(fc) = self.data.get_mut(feed_url) {
+            if fc.items.remove(guid).is_some() {
+                fc.timestamp = now_secs();
                 self.dirty_disk.set(true);
             }
         }
     }
 
-    /// Return all known info-hashes across all feeds.
-    /// Rebuilds lazily only when the cache has been mutated since last call.
-    /// Returns an `Arc` so the set can outlive the MutexGuard.
-    pub fn all_info_hashes(&mut self) -> Arc<HashSet<String>> {
+    fn refresh_hash_sets(&mut self) {
         if self.dirty_hashes.get() {
-            let mut hashes = HashSet::new();
-            for fc in self.data.values() {
-                for hlist in fc.items.values() {
-                    for h in hlist {
-                        hashes.insert(h.clone());
-                    }
-                }
-            }
-            self.info_hashes = Arc::new(hashes);
+            self.info_hashes = Arc::new(self.seen_hashes.clone());
+            self.no_hash_keys = Arc::new(self.seen_no_hash.clone());
             self.dirty_hashes.set(false);
         }
+    }
+
+    /// Return all globally known info-hashes across all feeds, including hashes
+    /// retained from previous GUID revisions.
+    pub fn all_info_hashes(&mut self) -> Arc<HashSet<String>> {
+        self.refresh_hash_sets();
         Arc::clone(&self.info_hashes)
+    }
+
+    /// Return all globally known no-btih magnet identity keys.
+    pub fn all_no_hash_keys(&mut self) -> Arc<HashSet<String>> {
+        self.refresh_hash_sets();
+        Arc::clone(&self.no_hash_keys)
     }
 
     /// Persist to disk (only if dirty) and clean up stale entries.
     pub fn flush(&mut self) {
         let cutoff = now_secs().saturating_sub(30 * 24 * 3600);
 
-        // ── Cleanup: remove empty entries from feeds older than 30 days ──
+        // ── Cleanup: drop skipped/permanent markers from feeds older than 30 days ──
         let mut feeds_to_remove = Vec::new();
         for (url, fc) in self.data.iter_mut() {
             if fc.timestamp < cutoff {
                 let before = fc.items.len();
-                fc.items.retain(|_, hashes| !hashes.is_empty());
+                fc.items.retain(|_, item| item.status == CacheStatus::Added);
                 if fc.items.len() != before {
-                    info!(url = %crate::ssrf::redact_url(url), removed = before - fc.items.len(), "cleaned up empty items from old feed");
+                    info!(url = %crate::ssrf::redact_url(url), removed = before - fc.items.len(), "cleaned up stale non-added items from old feed");
                     fc.timestamp = now_secs();
-                    self.dirty_hashes.set(true);
                     self.dirty_disk.set(true);
                 }
             }
@@ -199,13 +329,17 @@ impl Cache {
         }
         if !feeds_to_remove.is_empty() {
             info!(count = feeds_to_remove.len(), "removed empty feeds");
-            self.dirty_hashes.set(true);
             self.dirty_disk.set(true);
         }
 
         // ── Persist to disk ────────────────────────────────────────
         if self.dirty_disk.get() {
-            if let Err(e) = save_cache_file(&self.file_path, &self.data) {
+            if let Err(e) = save_cache_file(
+                &self.file_path,
+                &self.data,
+                &self.seen_hashes,
+                &self.seen_no_hash,
+            ) {
                 warn!("failed to save cache: {e}");
             } else {
                 self.dirty_disk.set(false);
@@ -253,22 +387,27 @@ fn unescape_field(s: &str) -> String {
     out
 }
 
-/// Line format: feed_url\tguid\thash1,hash2,...\ttimestamp_unix
-///
-/// Lines starting with `#` are comments and ignored.
-/// This format is human-readable, grep-friendly, and trivial to parse.
-fn load_cache_file(path: &Path) -> HashMap<String, FeedCache> {
+#[derive(Default)]
+struct LoadedCache {
+    data: HashMap<String, FeedCache>,
+    seen_hashes: HashSet<String>,
+    seen_no_hash: HashSet<String>,
+    needs_rewrite: bool,
+}
+
+fn load_cache_file(path: &Path) -> LoadedCache {
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) => {
             warn!("failed to open cache file '{}': {e}", path.display());
-            return HashMap::new();
+            return LoadedCache::default();
         }
     };
 
-    let mut data: HashMap<String, FeedCache> = HashMap::new();
+    let mut loaded = LoadedCache::default();
     let reader = BufReader::new(file);
     let mut errors = 0u32;
+    let mut version = 0u8;
 
     for line in reader.lines() {
         let line = match line {
@@ -278,44 +417,56 @@ fn load_cache_file(path: &Path) -> HashMap<String, FeedCache> {
                 continue;
             }
         };
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let trimmed_end = line.trim_end_matches(['\r', '\n']);
+        if trimmed_end.trim().is_empty() {
             continue;
         }
-
-        let mut fields = line.splitn(4, '\t');
-        let feed_url = match fields.next() {
-            Some(f) if !f.is_empty() => unescape_field(f),
-            _ => {
-                errors += 1;
-                continue;
+        if trimmed_end.trim_start().starts_with('#') {
+            if trimmed_end.trim() == CACHE_HEADER_V3 {
+                version = 3;
             }
-        };
-        let guid = match fields.next() {
-            Some(g) if !g.is_empty() => unescape_field(g),
-            _ => {
+            continue;
+        }
+        if version == 0 {
+            version = if trimmed_end.starts_with("F\t")
+                || trimmed_end.starts_with("H\t")
+                || trimmed_end.starts_with("N\t")
+            {
+                3
+            } else {
+                2
+            };
+        }
+        if version == 3 {
+            if !parse_v3_line(trimmed_end, &mut loaded) {
                 errors += 1;
-                continue;
             }
-        };
-        let hashes: Vec<String> = fields
-            .next()
-            .unwrap_or("")
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_owned())
-            .collect();
-        let timestamp: u64 = fields.next().unwrap_or("0").parse().unwrap_or(0);
+        } else {
+            loaded.needs_rewrite = true;
+            if !parse_v2_line(trimmed_end, &mut loaded) {
+                errors += 1;
+            }
+        }
+    }
 
-        let entry = data
-            .entry(feed_url.to_owned())
-            .or_insert_with(|| FeedCache {
-                items: HashMap::new(),
-                timestamp: 0,
-            });
-        entry.items.insert(guid.to_owned(), hashes);
-        if timestamp > entry.timestamp {
-            entry.timestamp = timestamp;
+    // Ensure the global sets are consistent with persisted Added items.
+    let item_records: Vec<(String, CacheItem)> = loaded
+        .data
+        .values()
+        .flat_map(|fc| {
+            fc.items
+                .iter()
+                .map(|(guid, item)| (guid.clone(), item.clone()))
+        })
+        .collect();
+    for (_, item) in item_records {
+        if item.status == CacheStatus::Added {
+            for hash in item.hashes {
+                loaded.seen_hashes.insert(hash);
+            }
+            if let Some(key) = item.no_hash_key {
+                loaded.seen_no_hash.insert(key);
+            }
         }
     }
 
@@ -323,14 +474,114 @@ fn load_cache_file(path: &Path) -> HashMap<String, FeedCache> {
         warn!(errors, path = %path.display(), "skipped malformed cache lines");
     }
     info!(
-        entries = data.values().map(|fc| fc.items.len()).sum::<usize>(),
+        entries = loaded.data.values().map(|fc| fc.items.len()).sum::<usize>(),
+        hashes = loaded.seen_hashes.len(),
+        no_hash_keys = loaded.seen_no_hash.len(),
         "loaded cache from text format"
     );
 
-    data
+    loaded
 }
 
-fn save_cache_file(path: &Path, data: &HashMap<String, FeedCache>) -> anyhow::Result<()> {
+fn parse_v3_line(line: &str, loaded: &mut LoadedCache) -> bool {
+    if let Some(rest) = line.strip_prefix("H\t") {
+        if !rest.is_empty() {
+            loaded.seen_hashes.insert(rest.to_owned());
+        }
+        return true;
+    }
+    if let Some(rest) = line.strip_prefix("N\t") {
+        if !rest.is_empty() {
+            loaded.seen_no_hash.insert(unescape_field(rest));
+        }
+        return true;
+    }
+
+    let mut fields = line.splitn(7, '\t');
+    if fields.next() != Some("F") {
+        return false;
+    }
+    let feed_url = unescape_field(fields.next().unwrap_or(""));
+    let guid = unescape_field(fields.next().unwrap_or(""));
+    if feed_url.is_empty() || guid.is_empty() {
+        return false;
+    }
+    let status = CacheStatus::parse(fields.next().unwrap_or(""));
+    let hashes: Vec<String> = fields
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let key_raw = fields.next().unwrap_or("");
+    let no_hash_key = if key_raw.is_empty() {
+        None
+    } else {
+        Some(unescape_field(key_raw))
+    };
+    let timestamp: u64 = fields.next().unwrap_or("0").parse().unwrap_or(0);
+
+    let item = CacheItem {
+        status,
+        hashes,
+        no_hash_key,
+    };
+    let entry = loaded.data.entry(feed_url).or_default();
+    entry.items.insert(guid, item);
+    if timestamp > entry.timestamp {
+        entry.timestamp = timestamp;
+    }
+    true
+}
+
+fn parse_v2_line(line: &str, loaded: &mut LoadedCache) -> bool {
+    let mut fields = line.splitn(4, '\t');
+    let feed_url = match fields.next() {
+        Some(f) if !f.is_empty() => unescape_field(f),
+        _ => return false,
+    };
+    let guid = match fields.next() {
+        Some(g) if !g.is_empty() => unescape_field(g),
+        _ => return false,
+    };
+    let raw_hashes: Vec<&str> = fields
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let timestamp: u64 = fields.next().unwrap_or("0").parse().unwrap_or(0);
+
+    let mut hashes = Vec::new();
+    let mut no_hash_key = None;
+    for hash in raw_hashes {
+        if hash == LEGACY_NO_HASH_MARKER {
+            no_hash_key = Some(format!("legacy:{feed_url}:{guid}"));
+        } else {
+            hashes.push(hash.to_owned());
+        }
+    }
+    let item = if !hashes.is_empty() || no_hash_key.is_some() {
+        CacheItem::added(hashes, no_hash_key)
+    } else {
+        CacheItem::skipped()
+    };
+
+    let entry = loaded.data.entry(feed_url).or_default();
+    entry.items.insert(guid, item);
+    if timestamp > entry.timestamp {
+        entry.timestamp = timestamp;
+    }
+    true
+}
+
+fn save_cache_file(
+    path: &Path,
+    data: &HashMap<String, FeedCache>,
+    seen_hashes: &HashSet<String>,
+    seen_no_hash: &HashSet<String>,
+) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -338,11 +589,13 @@ fn save_cache_file(path: &Path, data: &HashMap<String, FeedCache>) -> anyhow::Re
     let tmp = path.with_extension("tmp");
     let mut file = std::fs::File::create(&tmp)?;
 
-    writeln!(file, "# qat-rss cache v2")?;
+    writeln!(file, "{CACHE_HEADER_V3}")?;
     writeln!(
         file,
-        "# Format: feed_url\\tguid\\thash1,hash2,...\\ttimestamp_unix"
+        "# Format: F\\tfeed_url\\tguid\\tstatus\\thashes\\tno_hash_key\\ttimestamp_unix"
     )?;
+    writeln!(file, "# Format: H\\tinfohash")?;
+    writeln!(file, "# Format: N\\tno_hash_key")?;
 
     // Sort by feed_url for stable output (diff-friendly)
     let mut feeds: Vec<_> = data.iter().collect();
@@ -353,16 +606,33 @@ fn save_cache_file(path: &Path, data: &HashMap<String, FeedCache>) -> anyhow::Re
         let mut items: Vec<_> = fc.items.iter().collect();
         items.sort_by_key(|(guid, _)| *guid);
 
-        for (guid, hashes) in &items {
+        for (guid, item) in &items {
             writeln!(
                 file,
-                "{}\t{}\t{}\t{}",
+                "F\t{}\t{}\t{}\t{}\t{}\t{}",
                 escape_field(feed_url),
                 escape_field(guid),
-                hashes.join(","),
+                item.status.as_str(),
+                item.hashes.join(","),
+                item.no_hash_key
+                    .as_deref()
+                    .map(escape_field)
+                    .unwrap_or_default(),
                 fc.timestamp,
             )?;
         }
+    }
+
+    let mut hashes: Vec<_> = seen_hashes.iter().collect();
+    hashes.sort();
+    for hash in hashes {
+        writeln!(file, "H\t{hash}")?;
+    }
+
+    let mut keys: Vec<_> = seen_no_hash.iter().collect();
+    keys.sort();
+    for key in keys {
+        writeln!(file, "N\t{}", escape_field(key))?;
     }
 
     file.flush()?;
@@ -382,9 +652,16 @@ fn save_cache_file(path: &Path, data: &HashMap<String, FeedCache>) -> anyhow::Re
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct LegacyFeedCache {
+    items: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    timestamp: u64,
+}
+
 /// Load the old JSON format for one-time migration.
-fn load_json_cache(path: &Path) -> HashMap<String, FeedCache> {
-    match std::fs::read_to_string(path) {
+fn load_json_cache(path: &Path) -> LoadedCache {
+    let parsed: HashMap<String, LegacyFeedCache> = match std::fs::read_to_string(path) {
         Ok(contents) => serde_json::from_str(&contents).unwrap_or_else(|e| {
             warn!("failed to parse JSON cache during migration: {e}");
             HashMap::new()
@@ -393,7 +670,39 @@ fn load_json_cache(path: &Path) -> HashMap<String, FeedCache> {
             warn!("failed to read JSON cache for migration: {e}");
             HashMap::new()
         }
+    };
+
+    let mut loaded = LoadedCache {
+        needs_rewrite: true,
+        ..LoadedCache::default()
+    };
+    for (feed_url, legacy) in parsed {
+        let entry = loaded
+            .data
+            .entry(feed_url.clone())
+            .or_insert_with(|| FeedCache {
+                items: HashMap::new(),
+                timestamp: legacy.timestamp,
+            });
+        for (guid, raw_hashes) in legacy.items {
+            let mut hashes = Vec::new();
+            let mut no_hash_key = None;
+            for hash in raw_hashes {
+                if hash == LEGACY_NO_HASH_MARKER {
+                    no_hash_key = Some(format!("legacy:{feed_url}:{guid}"));
+                } else if !hash.is_empty() {
+                    hashes.push(hash);
+                }
+            }
+            let item = if !hashes.is_empty() || no_hash_key.is_some() {
+                CacheItem::added(hashes, no_hash_key)
+            } else {
+                CacheItem::skipped()
+            };
+            entry.items.insert(guid, item);
+        }
     }
+    loaded
 }
 
 fn default_cache_dir() -> anyhow::Result<PathBuf> {
@@ -421,6 +730,30 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
 
+    fn test_cache() -> Cache {
+        Cache {
+            data: HashMap::new(),
+            seen_hashes: HashSet::new(),
+            seen_no_hash: HashSet::new(),
+            file_path: PathBuf::from("/dev/null"),
+            info_hashes: Arc::new(HashSet::new()),
+            no_hash_keys: Arc::new(HashSet::new()),
+            dirty_hashes: Cell::new(false),
+            dirty_disk: Cell::new(false),
+        }
+    }
+
+    fn temp_path(suffix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "qat-rss-cache-{suffix}-{}-{}.cache",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
     #[test]
     fn field_escape_round_trip() {
         let original = "https://example.com/rss?x=1\tfoo\nbar\r\\baz";
@@ -428,102 +761,131 @@ mod tests {
     }
 
     #[test]
-    fn set_updates_changed_non_empty_hash_even_without_overwrite() {
-        let mut cache = Cache {
-            data: HashMap::new(),
-            file_path: PathBuf::from("/dev/null"),
-            info_hashes: Arc::new(HashSet::new()),
-            dirty_hashes: Cell::new(false),
-            dirty_disk: Cell::new(false),
-        };
+    fn seen_hashes_survive_guid_update() {
+        let mut cache = test_cache();
         let mut first = HashMap::new();
-        first.insert("g1".to_owned(), vec!["oldhash".to_owned()]);
-        cache.set("feed", &first, true);
+        first.insert(
+            "g1".to_owned(),
+            CacheItem::added(vec!["oldhash".into()], None),
+        );
+        cache.apply_items("feed", &first);
 
         let mut changed = HashMap::new();
-        changed.insert("g1".to_owned(), vec!["newhash".to_owned()]);
-        cache.set("feed", &changed, false);
-
-        assert_eq!(
-            cache
-                .get("feed")
-                .get("g1")
-                .and_then(|v| v.first())
-                .map(String::as_str),
-            Some("newhash")
+        changed.insert(
+            "g1".to_owned(),
+            CacheItem::added(vec!["newhash".into()], None),
         );
+        cache.apply_items("feed", &changed);
+
+        let item = cache.get("feed").remove("g1").unwrap();
+        assert_eq!(item.hashes, vec!["newhash"]);
+        let hashes = cache.all_info_hashes();
+        assert!(hashes.contains("oldhash"));
+        assert!(hashes.contains("newhash"));
     }
 
     #[test]
-    fn set_preserves_non_empty_hash_when_incoming_empty_without_overwrite() {
-        let mut cache = Cache {
-            data: HashMap::new(),
-            file_path: PathBuf::from("/dev/null"),
-            info_hashes: Arc::new(HashSet::new()),
-            dirty_hashes: Cell::new(false),
-            dirty_disk: Cell::new(false),
-        };
+    fn skipped_result_does_not_downgrade_added_entry() {
+        let mut cache = test_cache();
         let mut first = HashMap::new();
-        first.insert("g1".to_owned(), vec!["oldhash".to_owned()]);
-        cache.set("feed", &first, true);
+        first.insert(
+            "g1".to_owned(),
+            CacheItem::added(vec!["oldhash".into()], None),
+        );
+        cache.apply_items("feed", &first);
 
         let mut skipped = HashMap::new();
-        skipped.insert("g1".to_owned(), vec![]);
-        cache.set("feed", &skipped, false);
+        skipped.insert("g1".to_owned(), CacheItem::skipped());
+        cache.apply_items("feed", &skipped);
 
-        assert_eq!(
-            cache
-                .get("feed")
-                .get("g1")
-                .and_then(|v| v.first())
-                .map(String::as_str),
-            Some("oldhash")
-        );
+        let item = cache.get("feed").remove("g1").unwrap();
+        assert_eq!(item.status, CacheStatus::Added);
+        assert_eq!(item.hashes, vec!["oldhash"]);
     }
 
     #[test]
     fn explicit_cache_path_round_trips() {
-        let path = std::env::temp_dir().join(format!(
-            "qat-rss-cache-test-{}-{}.cache",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let path = temp_path("roundtrip");
         let mut cache = Cache::new(Some(&path)).unwrap();
         let mut items = HashMap::new();
-        items.insert("g1".to_owned(), vec!["abc".to_owned()]);
-        cache.set("https://example.com/rss", &items, true);
+        items.insert("g1".to_owned(), CacheItem::added(vec!["abc".into()], None));
+        cache.apply_items("https://example.com/rss", &items);
         cache.flush();
 
         let reloaded = Cache::new(Some(&path)).unwrap();
-        assert_eq!(
-            reloaded
-                .get("https://example.com/rss")
-                .get("g1")
-                .and_then(|v| v.first())
-                .map(String::as_str),
-            Some("abc")
-        );
+        let item = reloaded
+            .get("https://example.com/rss")
+            .remove("g1")
+            .unwrap();
+        assert_eq!(item.hashes, vec!["abc"]);
+        let mut reloaded = reloaded;
+        assert!(reloaded.all_info_hashes().contains("abc"));
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn set_new_empty_marker_marks_dirty() {
-        let mut cache = Cache {
-            data: HashMap::new(),
-            file_path: PathBuf::from("/dev/null"),
-            info_hashes: Arc::new(HashSet::new()),
-            dirty_hashes: Cell::new(false),
-            dirty_disk: Cell::new(false),
-        };
+    fn remove_item_forces_reevaluation_next_cycle() {
+        let mut cache = test_cache();
         let mut skipped = HashMap::new();
-        skipped.insert("g1".to_owned(), vec![]);
-        cache.set("feed", &skipped, false);
+        skipped.insert("g1".to_owned(), CacheItem::skipped());
+        cache.apply_items("feed", &skipped);
+        cache.remove_item("feed", "g1");
+        assert!(!cache.get("feed").contains_key("g1"));
+        assert!(cache.dirty_disk.get());
+    }
 
+    #[test]
+    fn recorded_seen_hash_survives_item_removal() {
+        let mut cache = test_cache();
+        cache.record_seen_hashes(&["keephash".into()], &[]);
+        let hashes = cache.all_info_hashes();
+        assert!(hashes.contains("keephash"));
+    }
+
+    #[test]
+    fn no_hash_keys_are_global_and_separate_from_info_hashes() {
+        let mut cache = test_cache();
+        let mut added = HashMap::new();
+        added.insert(
+            "g1".to_owned(),
+            CacheItem::added(vec![], Some("xt:[\"urn:btmh:1220abcd\"]".into())),
+        );
+        cache.apply_items("feed", &added);
+
+        assert!(cache.all_info_hashes().is_empty());
+        assert!(cache
+            .all_no_hash_keys()
+            .contains("xt:[\"urn:btmh:1220abcd\"]"));
+    }
+
+    #[test]
+    fn new_skipped_marker_marks_dirty() {
+        let mut cache = test_cache();
+        let mut skipped = HashMap::new();
+        skipped.insert("g1".to_owned(), CacheItem::skipped());
+        cache.apply_items("feed", &skipped);
         assert!(cache.get("feed").contains_key("g1"));
         assert!(cache.dirty_disk.get());
-        assert!(cache.dirty_hashes.get());
+    }
+
+    #[test]
+    fn legacy_v2_cache_migrates_to_v3() {
+        let path = temp_path("v2");
+        let yaml = "# qat-rss cache v2\n# Format: feed_url\\tguid\\thash1\\ttimestamp_unix\nhttps://example.com/rss\tg1\tabc123\t1700000000\nhttps://example.com/rss\tg2\t!added-no-infohash\t1700000000\n";
+        std::fs::write(&path, yaml).unwrap();
+
+        let mut cache = Cache::new(Some(&path)).unwrap();
+        let items = cache.get("https://example.com/rss");
+        assert_eq!(items["g1"].status, CacheStatus::Added);
+        assert_eq!(items["g1"].hashes, vec!["abc123"]);
+        assert_eq!(items["g2"].status, CacheStatus::Added);
+        assert!(items["g2"].no_hash_key.is_some());
+        assert!(cache.all_info_hashes().contains("abc123"));
+        assert_eq!(cache.all_no_hash_keys().len(), 1);
+
+        cache.flush();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(CACHE_HEADER_V3));
+        let _ = std::fs::remove_file(&path);
     }
 }

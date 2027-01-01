@@ -47,7 +47,7 @@ pub fn redirect_policy() -> redirect::Policy {
             Ok(()) => attempt.follow(),
             Err(reason) => {
                 tracing::warn!(
-                    url = %attempt.url(),
+                    url = %redact_url(attempt.url().as_str()),
                     %reason,
                     "blocked redirect to non-public target"
                 );
@@ -132,11 +132,13 @@ fn is_public_ip_v4(ip: Ipv4Addr) -> bool {
     let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64; // 100.64.0.0/10
     let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0; // 192.0.0.0/24
     let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19); // 198.18.0.0/15
+    let is_6to4_relay = o[0] == 192 && o[1] == 88 && o[2] == 99; // 192.88.99.0/24
     let is_reserved = o[0] >= 240 || o[0] == 0;
 
     !(is_cgnat
         || is_ietf_protocol
         || is_benchmark
+        || is_6to4_relay
         || is_reserved
         || ip.is_loopback()
         || ip.is_private()
@@ -155,8 +157,39 @@ fn is_public_ip_v6(ip: Ipv6Addr) -> bool {
     let is_ula = (seg[0] & 0xfe00) == 0xfc00; // fc00::/7
     let is_site_local = (seg[0] & 0xffc0) == 0xfec0; // fec0::/10 (deprecated)
     let is_documentation = seg[0] == 0x2001 && seg[1] == 0x0db8; // 2001:db8::/32
-    if is_ula || is_site_local || is_documentation {
+    let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000; // 2001::/32
+    if is_ula || is_site_local || is_documentation || is_teredo {
         return false;
+    }
+    // 6to4 (2002::/16) embeds an IPv4 address in segments 1-2.
+    if seg[0] == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (seg[1] >> 8) as u8,
+            seg[1] as u8,
+            (seg[2] >> 8) as u8,
+            seg[2] as u8,
+        );
+        if !is_public_ip_v4(embedded) {
+            return false;
+        }
+    }
+    // NAT64 well-known prefix (64:ff9b::/96) embeds an IPv4 address.
+    if seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0
+    {
+        let embedded = Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            seg[6] as u8,
+            (seg[7] >> 8) as u8,
+            seg[7] as u8,
+        );
+        if !is_public_ip_v4(embedded) {
+            return false;
+        }
     }
     // IPv4-mapped / IPv4-compatible addresses inherit IPv4 restrictions.
     if let Some(v4) = ip.to_ipv4() {
@@ -179,6 +212,7 @@ mod tests {
             "172.16.0.1",
             "192.168.1.1",
             "169.254.169.254",
+            "192.88.99.1",
             "100.64.0.1",
             "0.0.0.0",
             "224.0.0.1",
@@ -188,6 +222,9 @@ mod tests {
             "fc00::1",
             "fd00:ec2::254",
             "fe80::1",
+            "2001::1",
+            "2002:7f00:1::",
+            "64:ff9b::7f00:1",
             "::ffff:127.0.0.1",
             "::ffff:192.168.1.1",
         ] {

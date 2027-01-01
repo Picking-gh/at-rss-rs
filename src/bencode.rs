@@ -40,6 +40,10 @@ fn find_info_range(data: &[u8]) -> Option<(usize, usize)> {
             return None;
         }
         if key == b"info" {
+            // A torrent's info value must be a dictionary.
+            if data.get(value_start) != Some(&b'd') {
+                return None;
+            }
             return Some((value_start, value_end));
         }
         pos = value_end;
@@ -69,8 +73,11 @@ fn skip_bvalue(data: &[u8], start: usize, depth: usize) -> Option<(usize, usize)
     match *data.get(pos)? {
         b'i' => {
             pos += 1;
+            if data.get(pos) == Some(&b'-') {
+                pos += 1;
+            }
             let digits_start = pos;
-            while pos < data.len() && data[pos] != b'e' {
+            while pos < data.len() && data[pos].is_ascii_digit() {
                 pos += 1;
             }
             if pos == digits_start || data.get(pos) != Some(&b'e') {
@@ -161,6 +168,14 @@ mod tests {
         assert!(extract_infohash(b"d4:infod1:ai1").is_none());
         assert!(extract_infohash(b"d4:info999999999999999999999999:a").is_none());
         assert!(extract_infohash(b"").is_none());
+    }
+
+    #[test]
+    fn rejects_non_dict_info_and_malformed_integers() {
+        assert!(extract_infohash(b"d4:info4:xxxxe").is_none());
+        assert!(extract_infohash(b"d4:infol1:ae").is_none());
+        assert!(extract_infohash(b"d4:infod1:ai12x34ee").is_none());
+        assert!(extract_infohash(b"d4:infod1:aiee").is_none());
     }
 
     #[test]

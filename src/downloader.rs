@@ -58,11 +58,13 @@ impl DownloaderClient {
                 }
             }
             "transmission" => {
-                let auth = match (&dl.username, &dl.password) {
-                    (Some(u), Some(p)) if !u.is_empty() || !p.is_empty() => {
-                        Some((u.clone(), p.clone()))
-                    }
-                    _ => None,
+                let auth = if dl.username.is_some() || dl.password.is_some() {
+                    Some((
+                        dl.username.clone().unwrap_or_default(),
+                        dl.password.clone().unwrap_or_default(),
+                    ))
+                } else {
+                    None
                 };
                 Self::Transmission {
                     rpc_url: dl.rpc_url.clone(),
@@ -110,6 +112,47 @@ impl DownloaderClient {
         }
     }
 
+    /// Best-effort check whether any of `hashes` is already present in this
+    /// downloader. Used after an ambiguous add failure (e.g. timeout after the
+    /// downloader accepted the request) before failing over or retrying.
+    pub async fn has_torrent(&self, hashes: &[String]) -> bool {
+        if hashes.is_empty() {
+            return false;
+        }
+        let wanted: std::collections::HashSet<String> =
+            hashes.iter().map(|h| h.to_ascii_lowercase()).collect();
+        let result = match self {
+            Self::Aria2c {
+                rpc_url,
+                token_prefix,
+                client,
+                ..
+            } => aria2c_has_torrent(client, rpc_url, token_prefix, &wanted).await,
+            Self::Transmission {
+                rpc_url,
+                session_id,
+                auth,
+                client,
+                ..
+            } => transmission_has_torrent(client, rpc_url, session_id, auth, &wanted).await,
+            Self::Qbittorrent {
+                rpc_url,
+                username,
+                password,
+                sid,
+                client,
+                ..
+            } => qbittorrent_has_torrent(client, rpc_url, username, password, sid, &wanted).await,
+        };
+        match result {
+            Ok(found) => found,
+            Err(e) => {
+                debug!(%e, "failed to verify torrent presence in downloader");
+                false
+            }
+        }
+    }
+
     pub async fn cleanup(&self) {
         match self {
             Self::Aria2c {
@@ -148,6 +191,74 @@ impl DownloaderClient {
             }
         }
     }
+}
+
+async fn aria2c_has_torrent(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    token_prefix: &str,
+    wanted: &std::collections::HashSet<String>,
+) -> anyhow::Result<bool> {
+    let calls: [(&str, serde_json::Value); 3] = [
+        ("aria2.tellActive", serde_json::json!(["infoHash"])),
+        (
+            "aria2.tellWaiting",
+            serde_json::json!([0, 1000, ["infoHash"]]),
+        ),
+        (
+            "aria2.tellStopped",
+            serde_json::json!([0, 1000, ["infoHash"]]),
+        ),
+    ];
+    for (method, param) in calls {
+        let items: Vec<serde_json::Value> =
+            aria2c_call(client, rpc_url, token_prefix, method, vec![param]).await?;
+        if items.iter().any(|item| {
+            item.get("infoHash")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|hash| wanted.contains(&hash.to_ascii_lowercase()))
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn transmission_has_torrent(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    session_id: &Mutex<Option<String>>,
+    auth: &Option<(String, String)>,
+    wanted: &std::collections::HashSet<String>,
+) -> anyhow::Result<bool> {
+    let args = serde_json::json!({"fields": ["hashString"]});
+    let result = tr_call(client, rpc_url, session_id, auth, "torrent-get", &args).await?;
+    Ok(result
+        .get("torrents")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|torrents| {
+            torrents.iter().any(|torrent| {
+                torrent
+                    .get("hashString")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|hash| wanted.contains(&hash.to_ascii_lowercase()))
+            })
+        }))
+}
+
+async fn qbittorrent_has_torrent(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    username: &Option<String>,
+    password: &Option<String>,
+    sid: &Mutex<Option<String>>,
+    wanted: &std::collections::HashSet<String>,
+) -> anyhow::Result<bool> {
+    qbittorrent_ensure_login(client, rpc_url, username, password, sid).await?;
+    let list = qbt_torrents_info(client, rpc_url, username, password, sid).await?;
+    Ok(list
+        .iter()
+        .any(|torrent| wanted.contains(&torrent.hash.to_ascii_lowercase())))
 }
 
 // ── Aria2c JSON-RPC ─────────────────────────────────────────────────
@@ -198,11 +309,23 @@ async fn aria2c_call<T: serde::de::DeserializeOwned>(
         .await
         .map_err(|e| anyhow::anyhow!("aria2c request ({method}): {e}"))?;
 
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(anyhow::anyhow!("aria2c ({method}) status {status}"));
+    }
+
     let body: Aria2Response = resp
         .json()
         .await
         .map_err(|e| anyhow::anyhow!("aria2c response ({method}) decode: {e}"))?;
 
+    aria2_result(method, body)
+}
+
+fn aria2_result<T: serde::de::DeserializeOwned>(
+    method: &str,
+    body: Aria2Response,
+) -> anyhow::Result<T> {
     if let Some(err) = body.error {
         return Err(anyhow::anyhow!(
             "aria2c error ({}): {}",
@@ -210,8 +333,11 @@ async fn aria2c_call<T: serde::de::DeserializeOwned>(
             err.message
         ));
     }
-
-    serde_json::from_value(body.result.unwrap_or(serde_json::Value::Null))
+    let result = body
+        .result
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| anyhow::anyhow!("aria2c response ({method}) missing result"))?;
+    serde_json::from_value(result)
         .map_err(|e| anyhow::anyhow!("aria2c response ({method}) parse: {e}"))
 }
 
@@ -460,12 +586,12 @@ async fn qbittorrent_ensure_login(
     }
 
     let (user, pass) = match (username.as_deref(), password.as_deref()) {
-        (Some(u), Some(p)) => (u, p),
-        _ => {
+        (None, None) => {
             // No credentials: qBittorrent may allow unauthenticated access on localhost.
             // We still try to proceed without a SID.
             return Ok(());
         }
+        (u, p) => (u.unwrap_or(""), p.unwrap_or("")),
     };
 
     let base = rpc_url.trim_end_matches('/');
@@ -670,12 +796,7 @@ async fn qbt_delete_torrents(
             qbittorrent_ensure_login(client, rpc_url, username, password, sid).await?;
             continue;
         }
-        if !resp.status().is_success() {
-            return Err(anyhow::anyhow!(
-                "qbittorrent cleanup delete failed with status {}",
-                resp.status()
-            ));
-        }
+        check_qbt_response(resp, "cleanup delete").await?;
         return Ok(());
     }
     Err(anyhow::anyhow!(
@@ -720,5 +841,40 @@ async fn qbittorrent_cleanup(
     match qbt_delete_torrents(client, rpc_url, username, password, sid, &hashes).await {
         Ok(()) => debug!(count = completed.len(), "qbittorrent cleanup done"),
         Err(e) => warn!("{e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aria2_missing_result_is_an_error() {
+        let body = Aria2Response {
+            result: None,
+            error: None,
+        };
+        let err = aria2_result::<serde_json::Value>("aria2.addUri", body).unwrap_err();
+        assert!(err.to_string().contains("missing result"));
+    }
+
+    #[test]
+    fn aria2_null_result_is_an_error() {
+        let body = Aria2Response {
+            result: Some(serde_json::Value::Null),
+            error: None,
+        };
+        let err = aria2_result::<serde_json::Value>("aria2.addUri", body).unwrap_err();
+        assert!(err.to_string().contains("missing result"));
+    }
+
+    #[test]
+    fn aria2_result_deserializes_payload() {
+        let body = Aria2Response {
+            result: Some(serde_json::json!("2089b05ecca3d829")),
+            error: None,
+        };
+        let gid: String = aria2_result("aria2.addUri", body).unwrap();
+        assert_eq!(gid, "2089b05ecca3d829");
     }
 }

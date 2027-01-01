@@ -22,7 +22,7 @@ the Go version — static binary, zero runtime dependencies, ~5 MB.
 
 ## Installation
 
-Requires Rust 1.80+.
+Requires Rust 1.85+ (matching the locked `reqwest 0.13` MSRV).
 
 ```bash
 git clone https://github.com/Picking-gh/at-rss-rs.git
@@ -94,8 +94,9 @@ my_anime:
 ### Extractor reference
 
 When `extracter` is present, the daemon extracts a hash from the specified RSS `tag`
-using `pattern` (regex with one capture group), then constructs a
-`magnet:?xt=urn:btih:...` URI. Valid tags: `title`, `link`, `description`,
+using `pattern` (regex; capture group 1 is used when present, otherwise the full
+match), then constructs a `magnet:?xt=urn:btih:...` URI. All matches in an entry
+are processed in the same cycle. Valid tags: `title`, `link`, `description`,
 `enclosure`, `guid`.
 
 ## Running
@@ -145,8 +146,9 @@ All `/api/*` routes require `Authorization: Bearer <TOKEN>` if `--token` is set.
 | `DELETE` | `/api/tasks/{name}`  | Delete a task  |
 
 Credentials in downloader configs are masked (`******`) in API responses; empty
-credentials are normalized to absent and preserving masked credentials requires
-matching the existing `(type, host, port)` downloader. Task create/update payloads
+credentials are normalized to absent. On update, masked/missing credentials are
+preserved by matching existing downloaders: exact `(type, host, port)` first, then
+same array slot/type, then a unique remaining downloader of the same type. Task create/update payloads
 are validated (downloader types, feed URLs, extracter regex/tag, filter groups)
 and invalid tasks return HTTP 400. Config changes take effect on the next polling
 cycle without restart.
@@ -154,8 +156,10 @@ cycle without restart.
 ## Cache
 
 Processed feed items are tracked in `~/.cache/qat-rss-rs.cache` (overridable
-with `--cache-path`; `XDG_CACHE_HOME` is respected). Legacy text and JSON cache
-files from the `at-rss-rs` naming are migrated automatically when present.
+with `--cache-path`; `XDG_CACHE_HOME` is respected). The cache keeps per-GUID
+state together with a global seen-infohash set and a separate global identity
+set for magnets without a parseable btih; legacy v2 text and JSON cache files are
+migrated automatically when present.
 
 ## Memory usage
 
@@ -164,8 +168,9 @@ connections per host, 30s idle timeout), bounded feed/torrent response sizes
 (10 MiB) and serial task execution — at most one feed fetch or torrent download
 happens at a time. Memory footprint stabilizes after the initial cache warm-up.
 The shared feed/torrent client blocks private/loopback/link-local targets via
-SSRF protection; downloader RPC clients are separate and can still access LAN
-downloaders. Use `--allow-private-network` only when explicitly subscribing to
+SSRF protection and ignores environment HTTP(S) proxy variables (a proxy would
+resolve target hosts itself and bypass the resolver check); downloader RPC clients
+are separate and can still access LAN downloaders. Use `--allow-private-network` only when explicitly subscribing to
 local/LAN feeds.
 
 ## systemd

@@ -15,13 +15,17 @@ use crate::{
 pub struct TorrentItem {
     pub url: String,
     pub info_hashes: Vec<String>,
+    /// Canonical magnet identity key used for global dedup when the magnet has
+    /// no btih infohash (e.g. v2-only `urn:btmh` magnets). `None` otherwise.
+    pub no_hash_key: Option<String>,
 }
 
 /// Outcome of evaluating a feed entry.
 pub enum EntryAction {
-    /// Item is ready to be sent to a downloader (magnet link, or enclosure
-    /// whose infohash was derived from the URL itself).
-    Ready(TorrentItem),
+    /// Items ready to be sent to a downloader (magnet link, or enclosure
+    /// whose infohash was derived from the URL itself). Trick mode can return
+    /// multiple matches from one entry so re-evaluation is idempotent.
+    Ready(Vec<TorrentItem>),
     /// Item is a .torrent file URL that must be downloaded to compute infohashes.
     /// The caller should call `download_torrent()` and then check dedup.
     FetchTorrent { url: String },
@@ -86,7 +90,7 @@ pub enum FeedFetchResult {
     Permanent,
 }
 
-fn is_permanent_feed_status(status: reqwest::StatusCode) -> bool {
+fn is_permanent_http_status(status: reqwest::StatusCode) -> bool {
     status.is_client_error()
         && status != reqwest::StatusCode::REQUEST_TIMEOUT
         && status != reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -123,6 +127,7 @@ impl FeedParser {
         let resp = match client.get(feed_url).send().await {
             Ok(r) => r,
             Err(e) => {
+                let e = e.without_url();
                 warn!(url = %crate::ssrf::redact_url(feed_url), "failed to fetch feed: {e}");
                 return Ok(FeedFetchResult::Retryable);
             }
@@ -131,7 +136,7 @@ impl FeedParser {
         let status = resp.status();
         if !status.is_success() {
             warn!(url = %crate::ssrf::redact_url(feed_url), %status, "feed fetch returned non-2xx status");
-            return Ok(if is_permanent_feed_status(status) {
+            return Ok(if is_permanent_http_status(status) {
                 FeedFetchResult::Permanent
             } else {
                 FeedFetchResult::Retryable
@@ -145,6 +150,7 @@ impl FeedParser {
                 return Ok(FeedFetchResult::Permanent);
             }
             Err(LimitedBodyError::Read(e)) => {
+                let e = e.without_url();
                 warn!(url = %crate::ssrf::redact_url(feed_url), "failed to read feed body: {e}");
                 return Ok(FeedFetchResult::Retryable);
             }
@@ -234,9 +240,13 @@ impl FeedParser {
     ) -> EntryAction {
         let values = get_tag_values(entry, &ext.tag);
         let mut known_hashes_acc: Vec<String> = Vec::new();
+        let mut ready: Vec<TorrentItem> = Vec::new();
+        let mut seen_in_entry: HashSet<String> = HashSet::new();
         for value in values {
-            if let Some(caps) = ext.re.captures(&value) {
-                let matched = match caps.get(1) {
+            for caps in ext.re.captures_iter(&value) {
+                // Accept both the documented one-capture-group form and a
+                // plain full-match pattern (as used by the example config).
+                let matched = match caps.get(1).or_else(|| caps.get(0)) {
                     Some(m) => m,
                     None => continue,
                 };
@@ -248,13 +258,20 @@ impl FeedParser {
                     known_hashes_acc.push(hash);
                     continue;
                 }
+                if !seen_in_entry.insert(hash.clone()) {
+                    continue;
+                }
                 let magnet = format!("magnet:?xt=urn:btih:{hash}");
                 debug!(magnet = %crate::ssrf::redact_url(&magnet), "found magnet (trick)");
-                return EntryAction::Ready(TorrentItem {
+                ready.push(TorrentItem {
                     url: magnet,
                     info_hashes: vec![hash],
+                    no_hash_key: None,
                 });
             }
+        }
+        if !ready.is_empty() {
+            return EntryAction::Ready(ready);
         }
         debug!("extracter did not match, skipping");
         EntryAction::Skip(known_hashes_acc)
@@ -323,21 +340,24 @@ impl FeedParser {
         if url.starts_with("magnet:") {
             let hashes = parse_magnet_url(url);
             if hashes.is_empty() {
-                debug!(?hashes, "found magnet (no infohash)");
-                return UrlResult::Act(EntryAction::Ready(TorrentItem {
+                let no_hash_key = magnet_identity_key(url);
+                debug!(?no_hash_key, "found magnet (no infohash)");
+                return UrlResult::Act(EntryAction::Ready(vec![TorrentItem {
                     url: url.to_owned(),
                     info_hashes: vec![],
-                }));
+                    no_hash_key: Some(no_hash_key),
+                }]));
             }
             let all_known = hashes.iter().all(|h| known_hashes.contains(h));
             if all_known {
                 return UrlResult::Known(hashes);
             }
             debug!(?hashes, "found magnet");
-            return UrlResult::Act(EntryAction::Ready(TorrentItem {
+            return UrlResult::Act(EntryAction::Ready(vec![TorrentItem {
                 url: url.to_owned(),
                 info_hashes: hashes,
-            }));
+                no_hash_key: None,
+            }]));
         }
 
         if url.starts_with("http://") || url.starts_with("https://") {
@@ -348,10 +368,11 @@ impl FeedParser {
                 }
                 let magnet = format!("magnet:?xt=urn:btih:{hash}");
                 debug!(?hash, "constructed magnet from URL hash");
-                return UrlResult::Act(EntryAction::Ready(TorrentItem {
+                return UrlResult::Act(EntryAction::Ready(vec![TorrentItem {
                     url: magnet,
                     info_hashes: vec![hash],
-                }));
+                    no_hash_key: None,
+                }]));
             }
             // Otherwise download as .torrent file (may redirect, may be raw bencode)
             return UrlResult::Act(EntryAction::FetchTorrent {
@@ -360,11 +381,6 @@ impl FeedParser {
         }
 
         UrlResult::Skip
-    }
-
-    /// Build a set of valid GUIDs for cache expiration.
-    pub(crate) fn guid_set(&self) -> HashSet<String> {
-        self.items.iter().map(|e| e.id.clone()).collect()
     }
 }
 
@@ -390,6 +406,7 @@ pub async fn download_torrent(
     let resp = match client.get(url).send().await {
         Ok(r) => r,
         Err(e) => {
+            let e = e.without_url();
             warn!(url = %crate::ssrf::redact_url(url), %e, "torrent download network error");
             return None; // transient — caller may retry
         }
@@ -397,13 +414,13 @@ pub async fn download_torrent(
 
     let status = resp.status();
     if !status.is_success() {
-        if status.is_client_error() {
+        if is_permanent_http_status(status) {
             // Permanent failure (403/404) — don't retry
             warn!(url = %crate::ssrf::redact_url(url), %status, "torrent download HTTP client error (skipping permanently)");
             return Some(vec![]); // empty hashes signals permanent skip
         }
         warn!(url = %crate::ssrf::redact_url(url), %status, "torrent download returned non-2xx");
-        return None; // server error — may retry
+        return None; // transient/server error — may retry
     }
 
     let bytes = match read_body_limited(resp, MAX_TORRENT_SIZE).await {
@@ -413,6 +430,7 @@ pub async fn download_torrent(
             return Some(vec![]);
         }
         Err(LimitedBodyError::Read(e)) => {
+            let e = e.without_url();
             warn!(url = %crate::ssrf::redact_url(url), %e, "failed to read torrent body");
             return None;
         }
@@ -475,6 +493,8 @@ fn get_tag_values(entry: &Entry, tag: &str) -> Vec<String> {
 fn extract_infohash_from_url(url_str: &str) -> Option<String> {
     let parsed = url::Url::parse(url_str).ok()?;
     for (key, value) in parsed.query_pairs() {
+        // Intentional: some trackers hide the btih in an arbitrary query value
+        // (not only `hash=`) while still exposing a 32/40-char infohash string.
         if key == "hash" || value.len() == 40 || value.len() == 32 {
             if let Ok(h) = normalize_infohash(&value) {
                 return Some(h);
@@ -482,6 +502,32 @@ fn extract_infohash_from_url(url_str: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Canonical identity for a magnet without a parseable btih: sorted `xt`
+/// values per spec, falling back to the whole URI if no `xt` is present.
+/// This is intentionally not an infohash and is kept in a separate dedup set.
+fn magnet_identity_key(uri: &str) -> String {
+    match url::Url::parse(uri) {
+        Ok(parsed) => {
+            let mut xt: Vec<String> = parsed
+                .query_pairs()
+                .filter(|(key, _)| key == "xt")
+                .map(|(_, value)| value.into_owned())
+                .collect();
+            if xt.is_empty() {
+                format!("uri:{uri}")
+            } else {
+                xt.sort();
+                xt.dedup();
+                format!(
+                    "xt:{}",
+                    serde_json::to_string(&xt).unwrap_or_else(|_| uri.to_owned())
+                )
+            }
+        }
+        Err(_) => format!("uri:{uri}"),
+    }
 }
 
 /// Parse infohashes from a magnet URI using proper URL parsing (matches Go's approach).
@@ -594,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_permanent_feed_statuses() {
+    fn classifies_permanent_http_statuses() {
         for status in [
             reqwest::StatusCode::BAD_REQUEST,
             reqwest::StatusCode::FORBIDDEN,
@@ -602,7 +648,7 @@ mod tests {
             reqwest::StatusCode::GONE,
         ] {
             assert!(
-                is_permanent_feed_status(status),
+                is_permanent_http_status(status),
                 "{status} should be permanent"
             );
         }
@@ -613,10 +659,64 @@ mod tests {
             reqwest::StatusCode::BAD_GATEWAY,
         ] {
             assert!(
-                !is_permanent_feed_status(status),
+                !is_permanent_http_status(status),
                 "{status} should be retryable"
             );
         }
+    }
+
+    #[test]
+    fn trick_mode_returns_all_matches_in_one_evaluation() {
+        let h1 = "0123456789abcdef0123456789abcdef01234567";
+        let h2 = "89abcdef0123456789abcdef0123456789abcdef";
+        let xml = format!(
+            r#"<rss version="2.0"><channel><title>t</title><item><title>e</title><guid>g</guid><description>{h1} {h2}</description></item></channel></rss>"#
+        );
+        let feed = feed_rs::parser::parse(xml.as_bytes()).unwrap();
+        let entry = &feed.entries[0];
+        for pattern in [r"([0-9a-f]{40})", r"[0-9a-f]{40}"] {
+            let parser = FeedParser {
+                items: vec![],
+                filter: None,
+                extracter: Some(ParsedExtracter {
+                    tag: "description".into(),
+                    re: Regex::new(pattern).unwrap(),
+                }),
+            };
+            match parser.evaluate_entry(entry, &HashSet::new()) {
+                EntryAction::Ready(items) => {
+                    let hashes: Vec<&str> =
+                        items.iter().map(|i| i.info_hashes[0].as_str()).collect();
+                    assert_eq!(hashes, vec![h1, h2], "pattern {pattern}");
+                }
+                other => panic!(
+                    "expected Ready for pattern {pattern}, got {:?}",
+                    std::mem::discriminant(&other)
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn magnet_identity_key_is_canonical_across_param_order_and_trackers() {
+        let a = "magnet:?xt=urn:btmh:1220abcd&tr=http%3A%2F%2Fa";
+        let b = "magnet:?tr=http%3A%2F%2Fb&xt=urn:btmh:1220abcd";
+        assert_eq!(magnet_identity_key(a), magnet_identity_key(b));
+
+        let c = "magnet:?xt=urn:btmh:1220abcd&xt=urn:btmh:1220ef01";
+        let d = "magnet:?xt=urn:btmh:1220ef01&xt=urn:btmh:1220abcd";
+        assert_eq!(magnet_identity_key(c), magnet_identity_key(d));
+        assert_ne!(magnet_identity_key(a), magnet_identity_key(c));
+    }
+
+    #[test]
+    fn infohash_from_url_accepts_implicit_long_query_values() {
+        let token = "0123456789abcdef0123456789abcdef01234567";
+        let url = format!("https://example.com/a.torrent?token={token}");
+        assert_eq!(extract_infohash_from_url(&url).as_deref(), Some(token));
+
+        let url = format!("https://example.com/a.torrent?hash={token}");
+        assert_eq!(extract_infohash_from_url(&url).as_deref(), Some(token));
     }
 
     #[test]

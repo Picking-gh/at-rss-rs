@@ -75,10 +75,13 @@ fn should_spa_fallback(clean_path: &str) -> bool {
 
 /// Serve static files from the web UI directory, with SPA fallback to index.html.
 async fn serve_spa(State(spa): State<SpaState>, uri: Uri, _req: Request<Body>) -> Response {
+    if uri.path().starts_with("/api") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let path_str = uri.path().trim_start_matches('/');
-    // Prevent directory traversal
+    // Prevent directory traversal (treat backslash as a separator too).
     let clean = path_str
-        .split('/')
+        .split(['/', '\\'])
         .filter(|s| !s.is_empty() && *s != "..")
         .collect::<Vec<_>>()
         .join("/");
@@ -154,7 +157,7 @@ async fn auth_middleware(
                 )
                     .into_response());
             }
-            if auth != Some(token.as_str()) {
+            if !auth.is_some_and(|a| constant_time_eq(a.as_bytes(), token.as_bytes())) {
                 return Ok(
                     (StatusCode::UNAUTHORIZED, "Unauthorized: Invalid token").into_response()
                 );
@@ -162,6 +165,17 @@ async fn auth_middleware(
         }
     }
     Ok(next.run(request).await)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 // ── Handlers ────────────────────────────────────────────────────────
@@ -490,6 +504,13 @@ mod tests {
         merge_downloader_credentials(&mut incoming, &existing);
         assert_eq!(incoming[0].username.as_deref(), Some("user1"));
         assert_eq!(incoming[1].username.as_deref(), Some("user2"));
+    }
+
+    #[test]
+    fn constant_time_eq_matches_only_identical_bytes() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secrex"));
+        assert!(!constant_time_eq(b"secret", b"secre"));
     }
 
     #[test]

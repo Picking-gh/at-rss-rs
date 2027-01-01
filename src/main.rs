@@ -91,7 +91,10 @@ async fn main() -> anyhow::Result<()> {
     if cli.allow_private_network {
         warn!("--allow-private-network enabled: SSRF protections are disabled for feed/torrent requests");
     } else {
+        // Disable environment HTTP(S)_PROXY for the untrusted fetch client:
+        // a proxy would resolve target hosts itself and bypass PublicOnlyResolver.
         client_builder = client_builder
+            .no_proxy()
             .dns_resolver(Arc::new(ssrf::PublicOnlyResolver))
             .redirect(ssrf::redirect_policy());
     }
@@ -126,6 +129,12 @@ async fn main() -> anyhow::Result<()> {
 
         let router = api::build_router(state, web_ui);
         let bind_addr = resolve_listen_addr(&addr)?;
+        if api_token.is_empty() && !bind_addr.ip().is_loopback() {
+            warn!(
+                %bind_addr,
+                "web server is listening on a non-loopback address without API authentication"
+            );
+        }
         let listener = tokio::net::TcpListener::bind(&bind_addr)
             .await
             .map_err(|e| anyhow::anyhow!("failed to bind web server to {bind_addr}: {e}"))?;
@@ -156,6 +165,7 @@ async fn main() -> anyhow::Result<()> {
     ));
 
     // ── Main loop: serial scheduler ─────────────────────────────────
+    let mut reload_enabled = true;
     loop {
         let now = Instant::now();
         let next_due = tasks
@@ -185,17 +195,25 @@ async fn main() -> anyhow::Result<()> {
                 info!("shutting down...");
                 break;
             }
-            _ = reload_rx.changed() => {
-                info!("config file changed, reloading...");
-                match config::load_config(&cli.config, cli.default_fetch_interval) {
-                    Ok(parsed) => {
-                        tasks = parsed
-                            .into_iter()
-                            .map(|pt| task::ScheduledTask::from_parsed(pt, cli.allow_private_network))
-                            .collect();
-                        info!(count = tasks.len(), "tasks reloaded");
+            reload = reload_rx.changed(), if reload_enabled => {
+                match reload {
+                    Ok(()) => {
+                        info!("config file changed, reloading...");
+                        match config::load_config(&cli.config, cli.default_fetch_interval) {
+                            Ok(parsed) => {
+                                tasks = parsed
+                                    .into_iter()
+                                    .map(|pt| task::ScheduledTask::from_parsed(pt, cli.allow_private_network))
+                                    .collect();
+                                info!(count = tasks.len(), "tasks reloaded");
+                            }
+                            Err(e) => error!(%e, "failed to reload config – keeping old tasks"),
+                        }
                     }
-                    Err(e) => error!(%e, "failed to reload config – keeping old tasks"),
+                    Err(_) => {
+                        error!("config watcher stopped; hot reload disabled");
+                        reload_enabled = false;
+                    }
                 }
             }
             _ = tokio::time::sleep(sleep_dur) => {
@@ -278,7 +296,10 @@ async fn watch_config_file(
     }) {
         Ok(w) => w,
         Err(e) => {
-            error!(%e, "failed to create file watcher");
+            error!(%e, "failed to create file watcher; hot reload disabled");
+            // Keep the watch sender alive so the main loop does not treat the
+            // closed channel as an endless stream of config-change events.
+            cancel.cancelled().await;
             return;
         }
     };
@@ -289,7 +310,8 @@ async fn watch_config_file(
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     if let Err(e) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
-        error!(%e, dir = %watch_dir.display(), "failed to watch config directory");
+        error!(%e, dir = %watch_dir.display(), "failed to watch config directory; hot reload disabled");
+        cancel.cancelled().await;
         return;
     }
 
