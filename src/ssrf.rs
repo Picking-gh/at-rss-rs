@@ -376,7 +376,7 @@ mod tests {
 
     #[tokio::test]
     async fn recognizes_resolver_blocked_errors_as_permanent() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_crypto_provider();
         let client = reqwest::Client::builder()
             .no_proxy()
             .dns_resolver(std::sync::Arc::new(DenyResolver))

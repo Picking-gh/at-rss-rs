@@ -82,9 +82,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── Shared HTTP client (one connection pool for all feed/torrent fetching) ─
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("rustls ring provider");
+    install_crypto_provider();
     let mut client_builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(2)
@@ -244,6 +242,14 @@ async fn main() -> anyhow::Result<()> {
 
     info!("all tasks stopped, exiting");
     Ok(())
+}
+
+/// Install the ring-backed rustls provider. Ring is kept for portability and
+/// small static builds; rustls marks it deprecated only because it lacks
+/// post-quantum key exchange, which this client does not require.
+#[allow(deprecated)]
+pub(crate) fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// Rebuild the task list while preserving unchanged tasks (including their
@@ -457,9 +463,7 @@ mod tests {
 
     fn ensure_crypto_provider() {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        });
+        ONCE.call_once(install_crypto_provider);
     }
 
     fn parsed_task(name: &str, feed: &str, interval_min: u64) -> ParsedTask {

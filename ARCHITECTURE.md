@@ -221,7 +221,7 @@ predictable. All tasks share a single `reqwest::Client`.
 
 ### 7. Credential masking in API
 
-Non-empty downloader credentials (tokens, passwords) are replaced with `"******"` in API responses. On update, if the incoming credential is `"******"` or missing, the existing value is preserved; empty strings and leftover masks are normalized to `None` before writing. API write paths operate on raw `serde_yaml::Value` task mappings, so structurally invalid tasks and unknown top-level task fields are preserved when other tasks are edited; unknown top-level fields on an updated task are merged back where possible. Incoming downloaders are matched to existing ones by exact `(type, host, port)` first, then by same array slot/type, then by unique remaining downloader of the same type, so editing host/port/rpcPath does not immediately drop credentials. Task creation uses the same credential normalization as updates.
+Non-empty downloader credentials (tokens, passwords) are replaced with `"******"` in API responses. On update, if the incoming credential is `"******"` or missing, the existing value is preserved; empty strings and leftover masks are normalized to `None` before writing. API write paths operate on raw `serde_yaml_ng::Value` task mappings, so structurally invalid tasks and unknown top-level task fields are preserved when other tasks are edited; unknown top-level fields on an updated task are merged back where possible. Incoming downloaders are matched to existing ones by exact `(type, host, port)` first, then by same array slot/type, then by unique remaining downloader of the same type, so editing host/port/rpcPath does not immediately drop credentials. Task creation uses the same credential normalization as updates.
 
 ### 8. Filter keyword normalization and tri-state include
 
@@ -282,7 +282,7 @@ Cache entries whose GUID scrolls out of the current feed snapshot are retained (
 | `axum` | HTTP framework (lightweight, tower-based) |
 | `reqwest` + `rustls` (ring) | HTTP client: `json` + `form` features (no OpenSSL dependency, ring crypto for pure-Rust builds) |
 | `feed-rs` | RSS/Atom parsing |
-| `serde_yaml` | YAML config |
+| `serde_yaml_ng` | YAML config |
 | `indexmap` | Preserve YAML task order across API writes |
 | `clap` | CLI argument parsing |
 | `notify` | File system watcher for config hot-reload |

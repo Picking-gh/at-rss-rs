@@ -23,7 +23,7 @@ the Go version — static binary, zero runtime dependencies, ~5 MB.
 
 ## Installation
 
-Requires Rust 1.85+ (matching the locked `reqwest 0.13` MSRV).
+Requires Rust 1.91+ (matching the `notify 9` MSRV).
 
 ```bash
 git clone https://github.com/Picking-gh/at-rss-rs.git

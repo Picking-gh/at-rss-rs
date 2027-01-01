@@ -582,9 +582,7 @@ mod tests {
 
     fn ensure_crypto_provider() {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        });
+        ONCE.call_once(crate::install_crypto_provider);
     }
 
     fn build_task(feed_url: &str, aria_url: &str, first_fetch: bool) -> ScheduledTask {

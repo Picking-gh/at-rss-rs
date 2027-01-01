@@ -311,7 +311,10 @@ const KNOWN_TASK_FIELDS: [&str; 5] = ["downloaders", "feeds", "filter", "extract
 
 /// Preserve unknown top-level fields from an existing task YAML mapping when
 /// replacing it with a serialized TaskConfig (future/Go-compat fields).
-fn preserve_unknown_task_fields(existing: &serde_yaml::Value, incoming: &mut serde_yaml::Value) {
+fn preserve_unknown_task_fields(
+    existing: &serde_yaml_ng::Value,
+    incoming: &mut serde_yaml_ng::Value,
+) {
     let (Some(existing_map), Some(incoming_map)) =
         (existing.as_mapping(), incoming.as_mapping_mut())
     else {
@@ -359,7 +362,7 @@ async fn create_task(
         )));
     }
 
-    let value = serde_yaml::to_value(&req.config)
+    let value = serde_yaml_ng::to_value(&req.config)
         .map_err(|e| AppError::bad_request(format!("failed to serialize task config: {e}")))?;
     config.insert(name, value);
     config::write_config_values(&state.config_path, &config)?;
@@ -398,7 +401,7 @@ async fn update_task(
     // Preserve credentials from existing downloaders when the task is
     // structurally valid. An invalid existing task can still be replaced.
     let existing_downloaders =
-        serde_yaml::from_value::<crate::config::TaskConfig>(existing_value.clone())
+        serde_yaml_ng::from_value::<crate::config::TaskConfig>(existing_value.clone())
             .map(|tc| tc.downloaders)
             .unwrap_or_default();
 
@@ -407,7 +410,7 @@ async fn update_task(
         normalize_downloader_credentials(dl);
     }
 
-    let mut value = serde_yaml::to_value(&incoming)
+    let mut value = serde_yaml_ng::to_value(&incoming)
         .map_err(|e| AppError::bad_request(format!("failed to serialize task config: {e}")))?;
     preserve_unknown_task_fields(existing_value, &mut value);
     config.insert(name.clone(), value);
@@ -572,18 +575,18 @@ mod tests {
 
     #[test]
     fn preserves_unknown_task_fields_on_update() {
-        let existing: serde_yaml::Value =
-            serde_yaml::from_str("customField: 42\nfeeds: [old]\n").unwrap();
-        let mut incoming: serde_yaml::Value = serde_yaml::from_str("feeds: [new]\n").unwrap();
+        let existing: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str("customField: 42\nfeeds: [old]\n").unwrap();
+        let mut incoming: serde_yaml_ng::Value = serde_yaml_ng::from_str("feeds: [new]\n").unwrap();
         preserve_unknown_task_fields(&existing, &mut incoming);
         let map = incoming.as_mapping().unwrap();
         assert_eq!(
-            map.get(serde_yaml::Value::String("customField".into()))
+            map.get(serde_yaml_ng::Value::String("customField".into()))
                 .and_then(|v| v.as_u64()),
             Some(42)
         );
         assert_eq!(
-            map.get(serde_yaml::Value::String("feeds".into()))
+            map.get(serde_yaml_ng::Value::String("feeds".into()))
                 .and_then(|v| v.as_sequence())
                 .and_then(|seq| seq.first())
                 .and_then(|v| v.as_str()),

@@ -228,7 +228,7 @@ pub fn load_config(path: &Path, cli_interval_min: u64) -> anyhow::Result<Vec<Par
 
     // Parse the top-level map as raw values first so a structural/type error
     // in one task does not prevent the remaining valid tasks from loading.
-    let raw: indexmap::IndexMap<String, serde_yaml::Value> = serde_yaml::from_str(&yaml)
+    let raw: indexmap::IndexMap<String, serde_yaml_ng::Value> = serde_yaml_ng::from_str(&yaml)
         .map_err(|e| anyhow::anyhow!("failed to parse config: {}", e))?;
 
     if raw.is_empty() {
@@ -237,7 +237,7 @@ pub fn load_config(path: &Path, cli_interval_min: u64) -> anyhow::Result<Vec<Par
 
     let mut tasks = Vec::with_capacity(raw.len());
     for (name, value) in raw {
-        let tc: TaskConfig = match serde_yaml::from_value(value) {
+        let tc: TaskConfig = match serde_yaml_ng::from_value(value) {
             Ok(tc) => tc,
             Err(e) => {
                 error!(task = %name, %e, "skipping structurally invalid task in config");
@@ -398,7 +398,7 @@ pub(crate) fn parse_downloader(dl: &DownloaderConfig) -> anyhow::Result<ParsedDo
 
 // ── YAML read/write with lock ───────────────────────────────────────
 
-pub type RawConfig = indexmap::IndexMap<String, serde_yaml::Value>;
+pub type RawConfig = indexmap::IndexMap<String, serde_yaml_ng::Value>;
 
 /// Read the top-level YAML mapping without deserializing individual tasks.
 /// Used by API write paths so tasks that currently fail deserialization are
@@ -409,7 +409,7 @@ pub fn read_config_values(path: &Path) -> anyhow::Result<RawConfig> {
     if yaml.trim().is_empty() {
         return Ok(RawConfig::new());
     }
-    serde_yaml::from_str(&yaml).map_err(|e| anyhow::anyhow!("failed to parse config: {}", e))
+    serde_yaml_ng::from_str(&yaml).map_err(|e| anyhow::anyhow!("failed to parse config: {}", e))
 }
 
 /// Read raw YAML config into a `Config` map, skipping structurally invalid
@@ -418,7 +418,7 @@ pub fn read_config_raw(path: &Path) -> anyhow::Result<Config> {
     let raw = read_config_values(path)?;
     let mut config = Config::new();
     for (name, value) in raw {
-        match serde_yaml::from_value(value) {
+        match serde_yaml_ng::from_value(value) {
             Ok(tc) => {
                 config.insert(name, tc);
             }
@@ -543,7 +543,7 @@ fn write_config_yaml(path: &Path, yaml: &str) -> anyhow::Result<()> {
 /// Write raw YAML values back atomically, preserving tasks that are not
 /// deserializable as `TaskConfig` (and any unknown fields on other tasks).
 pub fn write_config_values(path: &Path, config: &RawConfig) -> anyhow::Result<()> {
-    let yaml = serde_yaml::to_string(config)?;
+    let yaml = serde_yaml_ng::to_string(config)?;
     write_config_yaml(path, &yaml)
 }
 
@@ -552,7 +552,7 @@ mod tests {
     use super::*;
 
     fn base_task() -> TaskConfig {
-        serde_yaml::from_str(
+        serde_yaml_ng::from_str(
             "downloaders:\n- type: aria2c\nfeeds:\n- https://example.com/rss.xml\n",
         )
         .expect("valid task")
@@ -561,7 +561,7 @@ mod tests {
     #[test]
     fn example_config_is_valid() {
         let text = include_str!("../qat-rss.conf.example");
-        let cfg: Config = serde_yaml::from_str(text).expect("example YAML should parse");
+        let cfg: Config = serde_yaml_ng::from_str(text).expect("example YAML should parse");
         assert!(!cfg.is_empty());
         for (name, tc) in &cfg {
             validate_task_config(name, tc)
@@ -595,7 +595,7 @@ mod tests {
         let yaml = format!(
             "downloaders:\n- type: aria2c\nfeeds:\n- https://example.com/rss.xml\n{yaml_filter}"
         );
-        serde_yaml::from_str(&yaml).expect("valid task yaml")
+        serde_yaml_ng::from_str(&yaml).expect("valid task yaml")
     }
 
     #[test]
@@ -701,14 +701,14 @@ mod tests {
         std::fs::write(&path, yaml).unwrap();
         let mut raw = read_config_values(&path).unwrap();
         assert!(raw.contains_key("bad"));
-        let tc: TaskConfig = serde_yaml::from_str(
+        let tc: TaskConfig = serde_yaml_ng::from_str(
             "downloaders:\n- type: aria2c\nfeeds:\n- https://example.com/new.xml\n",
         )
         .unwrap();
-        raw.insert("new_task".into(), serde_yaml::to_value(tc).unwrap());
+        raw.insert("new_task".into(), serde_yaml_ng::to_value(tc).unwrap());
         write_config_values(&path, &raw).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
-        let reparsed: RawConfig = serde_yaml::from_str(&written).unwrap();
+        let reparsed: RawConfig = serde_yaml_ng::from_str(&written).unwrap();
         assert!(reparsed.contains_key("good"));
         assert!(reparsed.contains_key("new_task"));
         assert!(reparsed.contains_key("bad"));
@@ -736,8 +736,8 @@ mod tests {
     #[test]
     fn preserves_task_order_when_serializing() {
         let yaml = "z_task:\n  downloaders:\n  - type: aria2c\n  feeds:\n  - https://example.com/z.xml\na_task:\n  downloaders:\n  - type: aria2c\n  feeds:\n  - https://example.com/a.xml\n";
-        let cfg: Config = serde_yaml::from_str(yaml).expect("valid config");
-        let out = serde_yaml::to_string(&cfg).expect("serialize config");
+        let cfg: Config = serde_yaml_ng::from_str(yaml).expect("valid config");
+        let out = serde_yaml_ng::to_string(&cfg).expect("serialize config");
         let z = out.find("z_task").expect("z_task present");
         let a = out.find("a_task").expect("a_task present");
         assert!(z < a, "task order should be preserved: {out}");
