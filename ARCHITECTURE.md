@@ -43,7 +43,7 @@ src/
 | `config.rs` | Load/parse/write YAML config; validate feed URLs, extracter regex and filter groups (skip invalid tasks on load, reject invalid API writes, preserve unparseable tasks on write); parse downloader URLs; normalize filter keywords | `Config`, `RawConfig`, `TaskConfig`, `ParsedTask`, `ParsedFilterConfig`, `IncludeFilter` |
 | `task.rs` | Serial task execution: per-interval fetch → cleanup with retries | `ScheduledTask` |
 | `feed.rs` | Fetch RSS/Atom with bounded response size; evaluate each entry (filter, all enclosure/link candidates, magnet, .torrent, URL query infohash); download .torrent files | `FeedParser`, `EntryAction`, `EntryCandidate` |
-| `cache.rs` | Dedup: tracks per-GUID status/items per feed plus global seen infohash and no-btih magnet key sets; migrates legacy cache v2/JSON formats; expires stale permanent-failure markers; rebuilds hash snapshots lazily | `Cache`, `FeedCache`, `CacheItem`, `CacheStatus` |
+| `cache.rs` | Dedup: tracks per-GUID status/items per feed plus a global seen infohash set; migrates legacy cache v2/JSON formats; expires stale permanent-failure markers; rebuilds hash snapshots lazily | `Cache`, `FeedCache`, `CacheItem`, `CacheStatus` |
 | `ssrf.rs` | Protect untrusted feed/torrent downloads: public-only DNS resolver, URL pre-check, redirect target validation | `PublicOnlyResolver` |
 | `downloader.rs` | RPC clients for aria2c (JSON-RPC), Transmission (session-id renewal, auth), and qBittorrent (cookie-based SID auth) | `DownloaderClient` |
 | `api.rs` | Axum router: CRUD tasks, SPA static file serving, Bearer-token auth middleware | `ApiState` |
@@ -95,7 +95,7 @@ ScheduledTask::execute(cache, http_client)
   │
   ├── do_fetch(ignore_processed = !first_fetch)
   │     │
-  │     ├── Phase 1: snapshot known_hashes + known_no_hash_keys (brief lock)
+  │     ├── Phase 1: snapshot known_hashes (brief lock)
   │     │
   │     ├── Phase 2: for each feed_url (serially):
   │     │     ├── read processed items for THIS feed only (brief lock)
@@ -104,7 +104,7 @@ ScheduledTask::execute(cache, http_client)
   │     │     │     ├── should_skip? (filter keywords, t2s)
   │     │     │     ├── try_extract_trick? (regex on tag → all matching magnets)
   │     │     │     ├── try_extract_enclosure? (magnet / .torrent)
-  │     │     │     ├── no-btih magnet → canonical xt identity key
+  │     │     │     ├── magnet → extract valid urn:btih infohashes; invalid/v2-only skipped
   │     │     │     └── if .torrent: download_torrent() → hash
   │     │     ├── try_add(hashes) → downloader RPC (+ presence check on ambiguous errors)
   │     │     ├── update in-memory known_hashes (feed B sees feed A's)
@@ -146,19 +146,17 @@ The watcher uses `notify` on the config file's **parent directory**, not the fil
 
 ```
 # qat-rss cache v3
-# Format: F\tfeed_url\tguid\tstatus\thashes\tno_hash_key\ttimestamp_unix
+# Format: F\tfeed_url\tguid\tstatus\thashes\t<legacy>\ttimestamp_unix
 # Format: H\tinfohash
-# Format: N\tno_hash_key
 F\thttps://...\tguid-abc\tadded\tabc123,def456\t\t1719234567
 H\tabc123
 H\tdef456
-N\txt:["urn:sha1:abcd"]
 ```
 
-- `F` records store per-GUID processing state (`added` / `skipped` / `permanent`).
+- `F` records store per-GUID processing state (`added` / `skipped` / `permanent`). The sixth column is a reserved/ignored legacy column; new writes leave it empty and no `N` lines are written.
 - `H` records are a **global seen infohash set**, separate from GUID state, so updating a GUID to a different torrent never forgets old hashes.
-- `N` records are global canonical identity keys for magnet links without a parseable btih (sorted `xt` values, or full URI fallback); they are kept separate from infohashes and never treated as infohashes. No BitTorrent v2 hash semantics are used: pure v2-only `.torrent` files and `urn:btmh`-only magnets are unsupported and skipped, while hybrid `.torrent` files are handled through their v1 SHA1 info-hash. Legacy cache entries or `N` keys carrying obsolete v2 identities (`v2:` keys or older `xt:["urn:btmh:..."]` keys) are sanitized on load (v2-only Added items become Skipped; hybrid entries keep their v1 hashes and drop the v2 key); legacy JSON cache migration also rebuilds the global seen sets from Added items so migrated hashes are not added twice.
-- Legacy cache-format v2 text caches (`feed_url\tguid\thashes\ttimestamp`) and old JSON caches migrate on first load; the legacy `!added-no-infohash` marker becomes an `added` item with a legacy key.
+- Dedup is infohash-only. Pure v2-only `.torrent` files and `urn:btmh`-only magnets are unsupported and skipped; hybrid `.torrent` files are handled through their v1 SHA1 info-hash. On load, legacy `N` lines are ignored, legacy `added` entries without hashes (old no-hash/v2 identity records) become `skipped`, and hybrid entries keep their v1 hashes.
+- Legacy cache-format v2 text caches (`feed_url\tguid\thashes\ttimestamp`) and old JSON caches migrate on first load; the legacy `!added-no-infohash` marker becomes a `skipped` item because no-hash entries are no longer actionable. JSON migration rebuilds the global seen sets from Added items.
 
 Why not JSON/SQLite?
 - **Human-readable**: grep/awk friendly for debugging

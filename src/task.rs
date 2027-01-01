@@ -119,23 +119,15 @@ enum FetchFailure {
     Permanent(anyhow::Error),
 }
 
-fn merge_added_item(
-    new_items: &mut HashMap<String, CacheItem>,
-    guid: String,
-    hashes: Vec<String>,
-    no_hash_key: Option<String>,
-) {
+fn merge_added_item(new_items: &mut HashMap<String, CacheItem>, guid: String, hashes: Vec<String>) {
     let item = new_items
         .entry(guid)
-        .or_insert_with(|| CacheItem::added(Vec::new(), None));
+        .or_insert_with(|| CacheItem::added(Vec::new()));
     item.status = CacheStatus::Added;
     for hash in hashes {
         if !item.hashes.contains(&hash) {
             item.hashes.push(hash);
         }
-    }
-    if no_hash_key.is_some() {
-        item.no_hash_key = no_hash_key;
     }
 }
 
@@ -146,13 +138,9 @@ async fn do_fetch(
     ignore_processed: bool,
     feed_indices: &[usize],
 ) -> Result<(), FetchFailure> {
-    // ── Phase 1: snapshot known hashes / no-infohash keys (brief lock) ─
-    let (cached_hashes, cached_no_hash_keys) = {
-        let mut c = cache.lock().await;
-        (c.all_info_hashes(), c.all_no_hash_keys())
-    };
+    // ── Phase 1: snapshot known hashes (brief lock) ─────────────────
+    let cached_hashes = { cache.lock().await.all_info_hashes() };
     let mut known_hashes = (*cached_hashes).clone();
-    let mut known_no_hash = (*cached_no_hash_keys).clone();
 
     let mut feeds_processed = 0usize;
     let mut retryable_failures: Vec<(usize, anyhow::Error)> = Vec::new();
@@ -244,7 +232,7 @@ async fn do_fetch(
                                 let all_known = hashes.iter().all(|h| known_hashes.contains(h));
                                 if all_known {
                                     debug!(url = %crate::ssrf::redact_url(url), ?hashes, "torrent hash already known from cache, skipping");
-                                    merge_added_item(&mut new_items, guid.clone(), hashes, None);
+                                    merge_added_item(&mut new_items, guid.clone(), hashes);
                                 } else {
                                     info!(url = %crate::ssrf::redact_url(url), ?hashes, "using cached torrent hash");
                                     torrents_to_add.push((
@@ -252,7 +240,6 @@ async fn do_fetch(
                                         TorrentItem {
                                             url: url.clone(),
                                             info_hashes: hashes,
-                                            no_hash_key: None,
                                         },
                                     ));
                                 }
@@ -268,32 +255,8 @@ async fn do_fetch(
                         match candidate {
                             EntryCandidate::Torrent(item) => {
                                 if item.info_hashes.is_empty() {
-                                    if let Some(existing) = processed
-                                        .get(&guid)
-                                        .filter(|cached| {
-                                            cached.status == CacheStatus::Added
-                                                && cached.no_hash_key.is_some()
-                                        })
-                                        .cloned()
-                                    {
-                                        debug!(%guid, "magnet without infohash already added, skipping");
-                                        new_items.insert(guid.clone(), existing);
-                                        continue;
-                                    }
-                                    if item
-                                        .no_hash_key
-                                        .as_ref()
-                                        .is_some_and(|key| known_no_hash.contains(key))
-                                    {
-                                        debug!(%guid, "magnet without infohash already known globally, skipping");
-                                        merge_added_item(
-                                            &mut new_items,
-                                            guid.clone(),
-                                            vec![],
-                                            item.no_hash_key.clone(),
-                                        );
-                                        continue;
-                                    }
+                                    debug!(%guid, "torrent without infohash skipped");
+                                    continue;
                                 }
                                 torrents_to_add.push((guid.clone(), item));
                             }
@@ -344,17 +307,12 @@ async fn do_fetch(
                                                 &mut new_items,
                                                 guid.clone(),
                                                 info_hashes,
-                                                None,
                                             );
                                         } else {
                                             debug!(url = %crate::ssrf::redact_url(&url), ?info_hashes, "found torrent");
                                             torrents_to_add.push((
                                                 guid.clone(),
-                                                TorrentItem {
-                                                    url,
-                                                    info_hashes,
-                                                    no_hash_key: None,
-                                                },
+                                                TorrentItem { url, info_hashes },
                                             ));
                                         }
                                     }
@@ -386,7 +344,7 @@ async fn do_fetch(
                     if hashes.is_empty() {
                         new_items.insert(guid, CacheItem::skipped());
                     } else {
-                        merge_added_item(&mut new_items, guid, hashes, None);
+                        merge_added_item(&mut new_items, guid, hashes);
                     }
                 }
             }
@@ -394,7 +352,6 @@ async fn do_fetch(
 
         // ── Phase 3: try adding torrents to downloaders ─────────────
         let mut newly_added_hashes: Vec<String> = Vec::new();
-        let mut newly_added_no_hash_keys: Vec<String> = Vec::new();
         for (guid, torrent) in torrents_to_add {
             // Another entry in this same batch may already have added all
             // these hashes. Record it as processed without adding it twice.
@@ -402,22 +359,8 @@ async fn do_fetch(
                 && torrent.info_hashes.iter().all(|h| known_hashes.contains(h))
             {
                 debug!(%guid, "torrent already added earlier in this batch, skipping");
-                merge_added_item(
-                    &mut new_items,
-                    guid,
-                    torrent.info_hashes,
-                    torrent.no_hash_key,
-                );
+                merge_added_item(&mut new_items, guid, torrent.info_hashes);
                 continue;
-            }
-            if torrent.info_hashes.is_empty() {
-                if let Some(key) = &torrent.no_hash_key {
-                    if known_no_hash.contains(key) {
-                        debug!(%guid, "magnet without infohash already added earlier in this batch, skipping");
-                        merge_added_item(&mut new_items, guid, vec![], Some(key.clone()));
-                        continue;
-                    }
-                }
             }
 
             let added = try_add(&task.downloaders, &torrent).await;
@@ -427,16 +370,7 @@ async fn do_fetch(
                     known_hashes.insert(h.clone());
                     newly_added_hashes.push(h.clone());
                 }
-                if let Some(key) = &torrent.no_hash_key {
-                    known_no_hash.insert(key.clone());
-                    newly_added_no_hash_keys.push(key.clone());
-                }
-                merge_added_item(
-                    &mut new_items,
-                    guid,
-                    torrent.info_hashes,
-                    torrent.no_hash_key,
-                );
+                merge_added_item(&mut new_items, guid, torrent.info_hashes);
             } else {
                 new_items.remove(&guid);
                 retry_guids.push(guid);
@@ -453,7 +387,7 @@ async fn do_fetch(
         // ── Phase 4: update cache per-feed (brief lock) ─────────────
         {
             let mut c = cache.lock().await;
-            c.record_seen_hashes(&newly_added_hashes, &newly_added_no_hash_keys);
+            c.record_seen_hashes(&newly_added_hashes);
             // A GUID whose re-evaluation failed transiently must not keep an
             // old empty/skip marker, otherwise the next normal cycle would
             // treat it as processed and never retry until the next reload.
@@ -780,10 +714,7 @@ mod tests {
         {
             let mut c = cache.lock().await;
             let mut items = HashMap::new();
-            items.insert(
-                "g1".to_owned(),
-                CacheItem::added(vec![HASH.to_owned()], None),
-            );
+            items.insert("g1".to_owned(), CacheItem::added(vec![HASH.to_owned()]));
             c.apply_items(&feed_url, &items);
         }
 

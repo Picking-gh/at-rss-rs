@@ -134,10 +134,20 @@ for qBittorrent). Hybrid presence checks on qBittorrent rely on the API exposing
 `infohash_v1`; builds that only return a v2-truncated `hash` field may not detect
 an already-added hybrid torrent after an ambiguous add error.
 
-Case handling follows the URI/URN specs: URL schemes (`HTTP`, `MAGNET`, ...) and
-URN prefixes (`urn:btih:` / `urn:btmh:`) are case-insensitive, while magnet
-query parameter names are case-sensitive (`xt` must be lowercase; unknown or
-wrong-case parameter names do not satisfy the required `xt` parameter).
+### Magnet link handling
+
+qat-rss is infohash-centric: a magnet link is valid only if it contains at least
+one `xt=urn:btih:` value that normalizes to a 40-character hex or 32-character
+base32 v1 infohash. Every valid btih `xt` is extracted and deduplicated. Invalid
+or unknown `xt` values are ignored when a valid btih exists; if no valid btih
+exists, a magnet with `urn:btmh:` is treated as unsupported v2-only, and anything
+else (no `xt`, empty `xt`, or only invalid btih values) is treated as invalid.
+Both cases are skipped, and magnets without a valid v1 infohash are not passed
+through as opaque identities.
+
+Case handling follows URI/URN semantics: URL schemes (`HTTP`, `MAGNET`, ...) and
+URN prefixes (`urn:btih:` / `urn:btmh:`) are case-insensitive, while magnet query
+parameter names are case-sensitive (`xt` must be lowercase).
 
 ### Log redaction
 
@@ -219,10 +229,10 @@ cycle without restart.
 
 Processed feed items are tracked in `~/.cache/qat-rss-rs.cache` (overridable
 with `--cache-path`; `XDG_CACHE_HOME` is respected). The cache keeps per-GUID
-state together with a global seen-infohash set and a separate global identity
-set for magnet links without a parseable btih (opaque canonical `xt`/URI
-identity; pure v2-only torrents and magnets are not supported). Legacy cache
-format v2 text and JSON files are migrated automatically when present. Cache keys are the exact configured feed URL
+state together with a global seen-infohash set. Legacy cache-format v2 text and
+JSON files are migrated automatically when present; legacy no-hash/v2 identity
+entries are sanitized to skipped/ignored records because dedup is infohash-only.
+Cache keys are the exact configured feed URL
 and entry GUID; rotating feed URL tokens or non-stable GUIDs only affect per-GUID
 state (seen infohashes still deduplicate globally), so prefer stable feed URLs and
 GUIDs. The daemon locks a sibling `.lock` file on startup and refuses to start if

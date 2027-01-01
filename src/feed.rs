@@ -14,9 +14,6 @@ use crate::{
 pub struct TorrentItem {
     pub url: String,
     pub info_hashes: Vec<String>,
-    /// Canonical magnet identity key used for global dedup when the magnet has
-    /// no btih infohash. `None` otherwise.
-    pub no_hash_key: Option<String>,
 }
 
 /// One actionable candidate found in a feed entry.
@@ -269,7 +266,6 @@ impl FeedParser {
                 ready.push(EntryCandidate::Torrent(TorrentItem {
                     url: magnet,
                     info_hashes: vec![hash],
-                    no_hash_key: None,
                 }));
             }
         }
@@ -359,36 +355,27 @@ impl FeedParser {
     /// Process a detected torrent URL.
     fn handle_torrent_url(&self, url: &str, known_hashes: &HashSet<String>) -> UrlResult {
         if is_magnet_url(url) {
-            let hashes = parse_magnet_url(url);
-            if hashes.is_empty() {
-                if magnet_has_btmh_xt(url) {
+            match parse_magnet(url) {
+                MagnetParse::Valid(hashes) => {
+                    let all_known = hashes.iter().all(|h| known_hashes.contains(h));
+                    if all_known {
+                        return UrlResult::Known(hashes);
+                    }
+                    debug!(?hashes, "found magnet");
+                    return UrlResult::Torrent(TorrentItem {
+                        url: url.to_owned(),
+                        info_hashes: hashes,
+                    });
+                }
+                MagnetParse::UnsupportedV2Only => {
                     warn!(magnet = %crate::ssrf::redact_url(url), "v2-only magnet is unsupported, skipping");
                     return UrlResult::Skip;
                 }
-                if !magnet_has_xt_parameter(url) {
-                    // BEP 9: `xt` is the only mandatory parameter; parameter
-                    // names are case-sensitive in the URI query.
-                    warn!(magnet = %crate::ssrf::redact_url(url), "invalid magnet without xt parameter, skipping");
+                MagnetParse::Invalid => {
+                    warn!(magnet = %crate::ssrf::redact_url(url), "magnet has no valid btih infohash, skipping");
                     return UrlResult::Skip;
                 }
-                let no_hash_key = magnet_identity_key(url);
-                debug!(?no_hash_key, "found magnet (no infohash)");
-                return UrlResult::Torrent(TorrentItem {
-                    url: url.to_owned(),
-                    info_hashes: vec![],
-                    no_hash_key: Some(no_hash_key),
-                });
             }
-            let all_known = hashes.iter().all(|h| known_hashes.contains(h));
-            if all_known {
-                return UrlResult::Known(hashes);
-            }
-            debug!(?hashes, "found magnet");
-            return UrlResult::Torrent(TorrentItem {
-                url: url.to_owned(),
-                info_hashes: hashes,
-                no_hash_key: None,
-            });
         }
 
         if is_http_url(url) {
@@ -402,7 +389,6 @@ impl FeedParser {
                 return UrlResult::Torrent(TorrentItem {
                     url: magnet,
                     info_hashes: vec![hash],
-                    no_hash_key: None,
                 });
             }
             // Otherwise download as .torrent file (may redirect, may be raw bencode)
@@ -563,68 +549,51 @@ fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'
     Some(&value[prefix.len()..])
 }
 
-fn magnet_has_xt_parameter(uri: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(uri) else {
-        return false;
-    };
-    parsed
-        .query_pairs()
-        .any(|(key, value)| key == "xt" && !value.trim().is_empty())
+/// Result of extracting usable infohashes from a magnet URI.
+enum MagnetParse {
+    /// One or more valid v1 btih infohashes were found.
+    Valid(Vec<String>),
+    /// No valid v1 btih was found, but at least one `urn:btmh:` xt was.
+    UnsupportedV2Only,
+    /// No usable infohash was found.
+    Invalid,
 }
 
-fn magnet_has_btmh_xt(uri: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(uri) else {
-        return false;
-    };
-    parsed.query_pairs().any(|(key, value)| {
-        key == "xt" && strip_ascii_prefix_ignore_case(&value, "urn:btmh:").is_some()
-    })
-}
-
-/// Canonical identity for a magnet without a parseable btih: sorted `xt`
-/// values per spec, falling back to the whole URI if no `xt` is present.
-/// This is intentionally not an infohash and is kept in a separate dedup set.
-fn magnet_identity_key(uri: &str) -> String {
-    match url::Url::parse(uri) {
-        Ok(parsed) => {
-            let mut xt: Vec<String> = parsed
-                .query_pairs()
-                .filter(|(key, _)| key == "xt")
-                .map(|(_, value)| value.into_owned())
-                .collect();
-            if xt.is_empty() {
-                format!("uri:{uri}")
-            } else {
-                xt.sort();
-                xt.dedup();
-                format!(
-                    "xt:{}",
-                    serde_json::to_string(&xt).unwrap_or_else(|_| uri.to_owned())
-                )
-            }
-        }
-        Err(_) => format!("uri:{uri}"),
-    }
-}
-
-/// Parse infohashes from a magnet URI using proper URL parsing (matches Go's approach).
-fn parse_magnet_url(uri: &str) -> Vec<String> {
+/// Parse a magnet URI by extracting every valid `xt=urn:btih:` infohash.
+///
+/// Malformed/unknown `xt` values are ignored as long as a valid v1 infohash is
+/// present. If none is present, a `urn:btmh:` entry marks the magnet as
+/// unsupported v2-only; otherwise it is invalid. Magnet parameter names are
+/// case-sensitive per the URI query rules, while the `urn:btih:`/`urn:btmh:`
+/// prefixes are case-insensitive URNs.
+fn parse_magnet(uri: &str) -> MagnetParse {
     let parsed = match url::Url::parse(uri) {
         Ok(u) => u,
-        Err(_) => return Vec::new(),
+        Err(_) => return MagnetParse::Invalid,
     };
     let mut hashes = Vec::new();
+    let mut saw_v2 = false;
     for (key, value) in parsed.query_pairs() {
-        if key == "xt" {
-            if let Some(hash) = strip_ascii_prefix_ignore_case(&value, "urn:btih:") {
-                // query_pairs already does %-decoding
-                if let Ok(h) = normalize_infohash(hash) {
+        if key != "xt" {
+            continue;
+        }
+        if let Some(hash) = strip_ascii_prefix_ignore_case(&value, "urn:btih:") {
+            if let Ok(h) = normalize_infohash(hash) {
+                if !hashes.contains(&h) {
                     hashes.push(h);
                 }
             }
+        } else if strip_ascii_prefix_ignore_case(&value, "urn:btmh:").is_some() {
+            saw_v2 = true;
         }
     }
-    hashes
+    if !hashes.is_empty() {
+        MagnetParse::Valid(hashes)
+    } else if saw_v2 {
+        MagnetParse::UnsupportedV2Only
+    } else {
+        MagnetParse::Invalid
+    }
 }
 
 fn normalize_infohash(s: &str) -> anyhow::Result<String> {
@@ -821,32 +790,42 @@ mod tests {
     fn magnet_urn_prefixes_are_case_insensitive() {
         let hash = "0123456789abcdef0123456789abcdef01234567";
         let magnet = format!("magnet:?xt=URN:BTIH:{}", hash.to_uppercase());
-        assert_eq!(parse_magnet_url(&magnet), vec![hash.to_owned()]);
+        assert!(matches!(
+            parse_magnet(&magnet),
+            MagnetParse::Valid(hashes) if hashes == vec![hash.to_owned()]
+        ));
         let upper_scheme = format!("MAGNET:?xt=URN:BTIH:{}", hash.to_uppercase());
         assert!(is_magnet_url(&upper_scheme));
         assert!(is_torrent_url(&upper_scheme));
-        assert_eq!(parse_magnet_url(&upper_scheme), vec![hash.to_owned()]);
+        assert!(matches!(
+            parse_magnet(&upper_scheme),
+            MagnetParse::Valid(hashes) if hashes == vec![hash.to_owned()]
+        ));
         let v2 = format!(
             "magnet:?xt=URN:BTMH:1220{}",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_uppercase()
         );
-        assert!(magnet_has_btmh_xt(&v2));
-        assert!(parse_magnet_url(&v2).is_empty());
+        assert!(matches!(parse_magnet(&v2), MagnetParse::UnsupportedV2Only));
     }
 
     #[test]
     fn magnet_parameter_names_are_case_sensitive() {
         let hash = "0123456789abcdef0123456789abcdef01234567";
         let upper_key = format!("magnet:?XT=urn:btih:{}", hash.to_uppercase());
-        assert!(parse_magnet_url(&upper_key).is_empty());
-        assert!(!magnet_has_xt_parameter(&upper_key));
+        assert!(matches!(parse_magnet(&upper_key), MagnetParse::Invalid));
 
-        assert!(!magnet_has_xt_parameter("magnet:?xt=&dn=foo"));
-        assert!(!magnet_has_xt_parameter("magnet:?xt=%20%20&dn=foo"));
-        assert!(magnet_has_xt_parameter(&format!(
-            "magnet:?xt=urn:btih:{}",
-            hash.to_uppercase()
-        )));
+        assert!(matches!(
+            parse_magnet("magnet:?xt=&dn=foo"),
+            MagnetParse::Invalid
+        ));
+        assert!(matches!(
+            parse_magnet("magnet:?xt=%20%20&dn=foo"),
+            MagnetParse::Invalid
+        ));
+        assert!(matches!(
+            parse_magnet(&format!("magnet:?xt=urn:btih:{}", hash.to_uppercase())),
+            MagnetParse::Valid(hashes) if hashes == vec![hash.to_owned()]
+        ));
 
         let xml = format!(
             r#"<rss version="2.0"><channel><title>t</title><item><title>e</title><guid>g</guid><link>{upper_key}</link></item></channel></rss>"#
@@ -903,6 +882,27 @@ mod tests {
     }
 
     #[test]
+    fn parse_magnet_keeps_valid_part_and_rejects_invalid_btih() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let mixed = format!(
+            "magnet:?xt=urn:btih:bad&xt=urn:btih:{}&xt=urn:btmh:1220dead",
+            hash.to_uppercase()
+        );
+        assert!(matches!(
+            parse_magnet(&mixed),
+            MagnetParse::Valid(hashes) if hashes == vec![hash.to_owned()]
+        ));
+        assert!(matches!(
+            parse_magnet("magnet:?xt=urn:btih:"),
+            MagnetParse::Invalid
+        ));
+        assert!(matches!(
+            parse_magnet("magnet:?xt=urn:btih:not-a-hash"),
+            MagnetParse::Invalid
+        ));
+    }
+
+    #[test]
     fn v2_only_magnet_is_skipped() {
         let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let xml = format!(
@@ -919,18 +919,6 @@ mod tests {
             EntryAction::Skip(hashes) => assert!(hashes.is_empty()),
             EntryAction::Candidates(_) => panic!("v2-only magnet should be skipped"),
         }
-    }
-
-    #[test]
-    fn magnet_identity_key_is_canonical_across_param_order_and_trackers() {
-        let a = "magnet:?xt=urn:ed2k:abcd&tr=http%3A%2F%2Fa";
-        let b = "magnet:?tr=http%3A%2F%2Fb&xt=urn:ed2k:abcd";
-        assert_eq!(magnet_identity_key(a), magnet_identity_key(b));
-
-        let c = "magnet:?xt=urn:ed2k:abcd&xt=urn:ed2k:ef01";
-        let d = "magnet:?xt=urn:ed2k:ef01&xt=urn:ed2k:abcd";
-        assert_eq!(magnet_identity_key(c), magnet_identity_key(d));
-        assert_ne!(magnet_identity_key(a), magnet_identity_key(c));
     }
 
     #[test]

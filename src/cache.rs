@@ -54,8 +54,6 @@ pub struct CacheItem {
     /// Info-hashes associated with this GUID (informational; global dedup uses
     /// the cache-level `seen_hashes` set so updating a GUID never forgets old hashes).
     pub hashes: Vec<String>,
-    /// Canonical magnet identity key for entries without a parseable btih.
-    pub no_hash_key: Option<String>,
     /// Last time this entry's marker was written/changed (unix seconds).
     /// Used to expire permanent-failure markers even on active feeds.
     pub timestamp: u64,
@@ -63,20 +61,17 @@ pub struct CacheItem {
 
 impl PartialEq for CacheItem {
     fn eq(&self, other: &Self) -> bool {
-        self.status == other.status
-            && self.hashes == other.hashes
-            && self.no_hash_key == other.no_hash_key
+        self.status == other.status && self.hashes == other.hashes
     }
 }
 
 impl Eq for CacheItem {}
 
 impl CacheItem {
-    pub fn added(hashes: Vec<String>, no_hash_key: Option<String>) -> Self {
+    pub fn added(hashes: Vec<String>) -> Self {
         Self {
             status: CacheStatus::Added,
             hashes,
-            no_hash_key,
             timestamp: 0,
         }
     }
@@ -85,7 +80,6 @@ impl CacheItem {
         Self {
             status: CacheStatus::Skipped,
             hashes: Vec::new(),
-            no_hash_key: None,
             timestamp: 0,
         }
     }
@@ -94,13 +88,12 @@ impl CacheItem {
         Self {
             status: CacheStatus::Permanent,
             hashes: Vec::new(),
-            no_hash_key: None,
             timestamp: 0,
         }
     }
 
     fn is_empty_skip(&self) -> bool {
-        self.status != CacheStatus::Added && self.hashes.is_empty() && self.no_hash_key.is_none()
+        self.status != CacheStatus::Added && self.hashes.is_empty()
     }
 }
 
@@ -126,15 +119,16 @@ pub struct FeedCache {
 /// Persistent cache of processed feed items.
 ///
 /// Text format v3:
-/// - `F\tfeed_url\tguid\tstatus\thash1,hash2,...\tno_hash_key\ttimestamp_unix`
+/// - `F\tfeed_url\tguid\tstatus\thash1,hash2,...\t<legacy>\ttimestamp_unix`
 /// - `H\tinfohash` (global seen infohashes, never forgotten when a GUID changes)
-/// - `N\tno_hash_key` (global cross-feed dedup keys for magnets without btih)
+///
+/// The sixth F column and historical `N` lines are accepted for backward
+/// compatibility but ignored; new writes leave the column empty and emit no N
+/// lines.
 pub struct Cache {
     data: HashMap<String, FeedCache>,
     /// Global set of infohashes ever successfully associated with a downloader.
     seen_hashes: HashSet<String>,
-    /// Global set of canonical no-btih magnet identity keys.
-    seen_no_hash: HashSet<String>,
     /// In-memory URL→result cache for downloaded .torrent files, used to
     /// avoid re-downloading the same URL across candidates/poll cycles.
     /// Positive hash results persist for the process lifetime; negative
@@ -143,8 +137,6 @@ pub struct Cache {
     file_path: PathBuf,
     /// Lazily rebuilt snapshot of `seen_hashes`.
     info_hashes: Arc<HashSet<String>>,
-    /// Lazily rebuilt snapshot of `seen_no_hash`.
-    no_hash_keys: Arc<HashSet<String>>,
     dirty_hashes: Cell<bool>,
     /// True if in-memory data has changed since last disk flush.
     dirty_disk: Cell<bool>,
@@ -199,11 +191,9 @@ impl Cache {
         let cache = Self {
             data: loaded.data,
             seen_hashes: loaded.seen_hashes,
-            seen_no_hash: loaded.seen_no_hash,
             torrent_url_results: HashMap::new(),
             file_path,
             info_hashes: Arc::new(HashSet::new()),
-            no_hash_keys: Arc::new(HashSet::new()),
             dirty_hashes: Cell::new(true),
             dirty_disk: Cell::new(loaded.needs_rewrite),
         };
@@ -239,7 +229,6 @@ impl Cache {
         }
 
         let mut new_hashes: Vec<String> = Vec::new();
-        let mut new_no_hash_keys: Vec<String> = Vec::new();
         let mut feed_changed = false;
 
         {
@@ -264,9 +253,6 @@ impl Cache {
 
                 if item.status == CacheStatus::Added {
                     new_hashes.extend(item.hashes.iter().cloned());
-                    if let Some(key) = &item.no_hash_key {
-                        new_no_hash_keys.push(key.clone());
-                    }
                 }
             }
         }
@@ -275,11 +261,6 @@ impl Cache {
             let mut seen_changed = false;
             for hash in new_hashes {
                 if self.seen_hashes.insert(hash) {
-                    seen_changed = true;
-                }
-            }
-            for key in new_no_hash_keys {
-                if self.seen_no_hash.insert(key) {
                     seen_changed = true;
                 }
             }
@@ -342,17 +323,12 @@ impl Cache {
         }
     }
 
-    /// Record successfully added hashes/keys globally even if the owning GUID
+    /// Record successfully added hashes globally even if the owning GUID
     /// is not persisted (e.g. one of several candidates failed transiently).
-    pub fn record_seen_hashes(&mut self, hashes: &[String], no_hash_keys: &[String]) {
+    pub fn record_seen_hashes(&mut self, hashes: &[String]) {
         let mut changed = false;
         for hash in hashes {
             if self.seen_hashes.insert(hash.clone()) {
-                changed = true;
-            }
-        }
-        for key in no_hash_keys {
-            if self.seen_no_hash.insert(key.clone()) {
                 changed = true;
             }
         }
@@ -376,7 +352,6 @@ impl Cache {
     fn refresh_hash_sets(&mut self) {
         if self.dirty_hashes.get() {
             self.info_hashes = Arc::new(self.seen_hashes.clone());
-            self.no_hash_keys = Arc::new(self.seen_no_hash.clone());
             self.dirty_hashes.set(false);
         }
     }
@@ -386,12 +361,6 @@ impl Cache {
     pub fn all_info_hashes(&mut self) -> Arc<HashSet<String>> {
         self.refresh_hash_sets();
         Arc::clone(&self.info_hashes)
-    }
-
-    /// Return all globally known no-btih magnet identity keys.
-    pub fn all_no_hash_keys(&mut self) -> Arc<HashSet<String>> {
-        self.refresh_hash_sets();
-        Arc::clone(&self.no_hash_keys)
     }
 
     /// Persist to disk (only if dirty) and clean up stale entries.
@@ -435,12 +404,7 @@ impl Cache {
 
         // ── Persist to disk ────────────────────────────────────────
         if self.dirty_disk.get() {
-            if let Err(e) = save_cache_file(
-                &self.file_path,
-                &self.data,
-                &self.seen_hashes,
-                &self.seen_no_hash,
-            ) {
+            if let Err(e) = save_cache_file(&self.file_path, &self.data, &self.seen_hashes) {
                 warn!("failed to save cache: {e}");
             } else {
                 self.dirty_disk.set(false);
@@ -492,7 +456,6 @@ fn unescape_field(s: &str) -> String {
 struct LoadedCache {
     data: HashMap<String, FeedCache>,
     seen_hashes: HashSet<String>,
-    seen_no_hash: HashSet<String>,
     needs_rewrite: bool,
 }
 
@@ -539,6 +502,9 @@ fn load_cache_file(path: &Path) -> LoadedCache {
             };
         }
         if version == 3 {
+            if trimmed_end.starts_with("N\t") {
+                loaded.needs_rewrite = true;
+            }
             if !parse_v3_line(trimmed_end, &mut loaded) {
                 errors += 1;
             }
@@ -550,7 +516,7 @@ fn load_cache_file(path: &Path) -> LoadedCache {
         }
     }
 
-    if sanitize_legacy_v2_cache(&mut loaded) {
+    if sanitize_unsupported_added_items(&mut loaded) {
         loaded.needs_rewrite = true;
     }
     rebuild_seen_sets_from_added(&mut loaded);
@@ -566,53 +532,25 @@ fn load_cache_file(path: &Path) -> LoadedCache {
     info!(
         entries = loaded.data.values().map(|fc| fc.items.len()).sum::<usize>(),
         hashes = loaded.seen_hashes.len(),
-        no_hash_keys = loaded.seen_no_hash.len(),
         "loaded cache from text format"
     );
 
     loaded
 }
 
-/// True for obsolete BitTorrent v2 identity keys left by older builds:
-/// either the temporary `v2:<sha256>` format or the older
-/// `xt:["urn:btmh:..."]` canonical xt format.
-fn is_legacy_v2_identity(key: &str) -> bool {
-    if key.starts_with("v2:") {
-        return true;
-    }
-    let lower = key.to_ascii_lowercase();
-    (lower.starts_with("xt:[") && lower.contains("urn:btmh:"))
-        || (lower.starts_with("uri:magnet:") && lower.contains("xt=urn:btmh:"))
-}
-
-/// Drop identities left over from older builds that briefly supported
-/// BitTorrent v2 identities. v2-only Added entries become Skipped; hybrid
-/// entries keep their v1 hashes but lose the obsolete v2 key.
-fn sanitize_legacy_v2_cache(loaded: &mut LoadedCache) -> bool {
+/// Entries previously marked `added` with no infohash (opaque no-btih magnets
+/// or removed v2 identities) are not actionable in the infohash-centric model.
+/// Convert them to `skipped` so normal polls do not retry them; hybrid entries
+/// keep their v1 hashes and remain `added`.
+fn sanitize_unsupported_added_items(loaded: &mut LoadedCache) -> bool {
     let mut changed = false;
-    let before = loaded.seen_no_hash.len();
-    loaded
-        .seen_no_hash
-        .retain(|key| !is_legacy_v2_identity(key));
-    if loaded.seen_no_hash.len() != before {
-        changed = true;
-    }
     for fc in loaded.data.values_mut() {
         for item in fc.items.values_mut() {
-            let has_v2_key = item
-                .no_hash_key
-                .as_deref()
-                .is_some_and(is_legacy_v2_identity);
-            if !has_v2_key {
-                continue;
-            }
-            changed = true;
             if item.status == CacheStatus::Added && item.hashes.is_empty() {
                 let timestamp = item.timestamp;
                 *item = CacheItem::skipped();
                 item.timestamp = timestamp;
-            } else {
-                item.no_hash_key = None;
+                changed = true;
             }
         }
     }
@@ -635,9 +573,6 @@ fn rebuild_seen_sets_from_added(loaded: &mut LoadedCache) {
             for hash in item.hashes {
                 loaded.seen_hashes.insert(hash);
             }
-            if let Some(key) = item.no_hash_key {
-                loaded.seen_no_hash.insert(key);
-            }
         }
     }
 }
@@ -649,10 +584,7 @@ fn parse_v3_line(line: &str, loaded: &mut LoadedCache) -> bool {
         }
         return true;
     }
-    if let Some(rest) = line.strip_prefix("N\t") {
-        if !rest.is_empty() {
-            loaded.seen_no_hash.insert(unescape_field(rest));
-        }
+    if line.starts_with("N\t") {
         return true;
     }
 
@@ -673,12 +605,10 @@ fn parse_v3_line(line: &str, loaded: &mut LoadedCache) -> bool {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    let key_raw = fields.next().unwrap_or("");
-    let no_hash_key = if key_raw.is_empty() {
-        None
-    } else {
-        Some(unescape_field(key_raw))
-    };
+    let legacy_key = fields.next().unwrap_or("");
+    if !legacy_key.is_empty() {
+        loaded.needs_rewrite = true;
+    }
     let timestamp: u64 = fields.next().unwrap_or("0").parse().unwrap_or(0);
     let timestamp = if timestamp == 0 {
         now_secs()
@@ -689,7 +619,6 @@ fn parse_v3_line(line: &str, loaded: &mut LoadedCache) -> bool {
     let item = CacheItem {
         status,
         hashes,
-        no_hash_key,
         timestamp,
     };
     let entry = loaded.data.entry(feed_url).or_default();
@@ -715,17 +644,13 @@ fn parse_v2_line(line: &str, loaded: &mut LoadedCache) -> bool {
         .collect();
     let timestamp: u64 = fields.next().unwrap_or("0").parse().unwrap_or(0);
 
-    let mut hashes = Vec::new();
-    let mut no_hash_key = None;
-    for hash in raw_hashes {
-        if hash == LEGACY_NO_HASH_MARKER {
-            no_hash_key = Some(format!("legacy:{feed_url}:{guid}"));
-        } else {
-            hashes.push(hash.to_owned());
-        }
-    }
-    let mut item = if !hashes.is_empty() || no_hash_key.is_some() {
-        CacheItem::added(hashes, no_hash_key)
+    let hashes: Vec<String> = raw_hashes
+        .into_iter()
+        .filter(|hash| *hash != LEGACY_NO_HASH_MARKER)
+        .map(str::to_owned)
+        .collect();
+    let mut item = if !hashes.is_empty() {
+        CacheItem::added(hashes)
     } else {
         CacheItem::skipped()
     };
@@ -744,7 +669,6 @@ fn save_cache_file(
     path: &Path,
     data: &HashMap<String, FeedCache>,
     seen_hashes: &HashSet<String>,
-    seen_no_hash: &HashSet<String>,
 ) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -767,10 +691,9 @@ fn save_cache_file(
     writeln!(file, "{CACHE_HEADER_V3}")?;
     writeln!(
         file,
-        "# Format: F\\tfeed_url\\tguid\\tstatus\\thashes\\tno_hash_key\\ttimestamp_unix"
+        "# Format: F\\tfeed_url\\tguid\\tstatus\\thashes\\t<legacy>\\ttimestamp_unix"
     )?;
     writeln!(file, "# Format: H\\tinfohash")?;
-    writeln!(file, "# Format: N\\tno_hash_key")?;
 
     // Sort by feed_url for stable output (diff-friendly)
     let mut feeds: Vec<_> = data.iter().collect();
@@ -784,15 +707,11 @@ fn save_cache_file(
         for (guid, item) in &items {
             writeln!(
                 file,
-                "F\t{}\t{}\t{}\t{}\t{}\t{}",
+                "F\t{}\t{}\t{}\t{}\t\t{}",
                 escape_field(feed_url),
                 escape_field(guid),
                 item.status.as_str(),
                 item.hashes.join(","),
-                item.no_hash_key
-                    .as_deref()
-                    .map(escape_field)
-                    .unwrap_or_default(),
                 item.timestamp,
             )?;
         }
@@ -802,12 +721,6 @@ fn save_cache_file(
     hashes.sort();
     for hash in hashes {
         writeln!(file, "H\t{hash}")?;
-    }
-
-    let mut keys: Vec<_> = seen_no_hash.iter().collect();
-    keys.sort();
-    for key in keys {
-        writeln!(file, "N\t{}", escape_field(key))?;
     }
 
     file.flush()?;
@@ -871,17 +784,12 @@ fn load_json_cache(path: &Path) -> LoadedCache {
         };
         let entry = loaded.data.entry(feed_url.clone()).or_default();
         for (guid, raw_hashes) in legacy.items {
-            let mut hashes = Vec::new();
-            let mut no_hash_key = None;
-            for hash in raw_hashes {
-                if hash == LEGACY_NO_HASH_MARKER {
-                    no_hash_key = Some(format!("legacy:{feed_url}:{guid}"));
-                } else if !hash.is_empty() {
-                    hashes.push(hash);
-                }
-            }
-            let mut item = if !hashes.is_empty() || no_hash_key.is_some() {
-                CacheItem::added(hashes, no_hash_key)
+            let hashes: Vec<String> = raw_hashes
+                .into_iter()
+                .filter(|hash| !hash.is_empty() && hash != LEGACY_NO_HASH_MARKER)
+                .collect();
+            let mut item = if !hashes.is_empty() {
+                CacheItem::added(hashes)
             } else {
                 CacheItem::skipped()
             };
@@ -889,7 +797,7 @@ fn load_json_cache(path: &Path) -> LoadedCache {
             entry.items.insert(guid, item);
         }
     }
-    let _ = sanitize_legacy_v2_cache(&mut loaded);
+    let _ = sanitize_unsupported_added_items(&mut loaded);
     rebuild_seen_sets_from_added(&mut loaded);
     loaded
 }
@@ -923,11 +831,9 @@ mod tests {
         Cache {
             data: HashMap::new(),
             seen_hashes: HashSet::new(),
-            seen_no_hash: HashSet::new(),
             torrent_url_results: HashMap::new(),
             file_path: PathBuf::from("/dev/null"),
             info_hashes: Arc::new(HashSet::new()),
-            no_hash_keys: Arc::new(HashSet::new()),
             dirty_hashes: Cell::new(false),
             dirty_disk: Cell::new(false),
         }
@@ -954,17 +860,11 @@ mod tests {
     fn seen_hashes_survive_guid_update() {
         let mut cache = test_cache();
         let mut first = HashMap::new();
-        first.insert(
-            "g1".to_owned(),
-            CacheItem::added(vec!["oldhash".into()], None),
-        );
+        first.insert("g1".to_owned(), CacheItem::added(vec!["oldhash".into()]));
         cache.apply_items("feed", &first);
 
         let mut changed = HashMap::new();
-        changed.insert(
-            "g1".to_owned(),
-            CacheItem::added(vec!["newhash".into()], None),
-        );
+        changed.insert("g1".to_owned(), CacheItem::added(vec!["newhash".into()]));
         cache.apply_items("feed", &changed);
 
         let item = cache.get("feed").remove("g1").unwrap();
@@ -978,10 +878,7 @@ mod tests {
     fn skipped_result_does_not_downgrade_added_entry() {
         let mut cache = test_cache();
         let mut first = HashMap::new();
-        first.insert(
-            "g1".to_owned(),
-            CacheItem::added(vec!["oldhash".into()], None),
-        );
+        first.insert("g1".to_owned(), CacheItem::added(vec!["oldhash".into()]));
         cache.apply_items("feed", &first);
 
         let mut skipped = HashMap::new();
@@ -998,7 +895,7 @@ mod tests {
         let path = temp_path("roundtrip");
         let mut cache = Cache::new(Some(&path)).unwrap();
         let mut items = HashMap::new();
-        items.insert("g1".to_owned(), CacheItem::added(vec!["abc".into()], None));
+        items.insert("g1".to_owned(), CacheItem::added(vec!["abc".into()]));
         cache.apply_items("https://example.com/rss", &items);
         cache.flush();
 
@@ -1072,42 +969,21 @@ mod tests {
     }
 
     #[test]
-    fn generic_magnet_keys_containing_btmh_text_are_not_sanitized() {
-        let mut cache = test_cache();
-        let mut items = HashMap::new();
-        items.insert(
-            "g1".to_owned(),
-            CacheItem::added(vec![], Some("uri:magnet:?dn=urn:btmh:not-an-xt".into())),
-        );
-        cache.apply_items("feed", &items);
-        let mut loaded = LoadedCache {
-            data: cache.data,
-            seen_hashes: cache.seen_hashes,
-            seen_no_hash: cache.seen_no_hash,
-            needs_rewrite: false,
-        };
-        assert!(!sanitize_legacy_v2_cache(&mut loaded));
-        assert_eq!(loaded.data["feed"].items["g1"].status, CacheStatus::Added);
-    }
-
-    #[test]
-    fn legacy_v2_identities_are_cleaned_up_on_load() {
-        let path = temp_path("legacy-v2-id");
+    fn legacy_no_hash_added_items_become_skipped_on_load() {
+        let path = temp_path("legacy-no-hash");
         let text = "# qat-rss cache v3\n\
 F\thttps://example.com/rss\tv2only\tadded\t\tv2:deadbeef\t1700000000\n\
 F\thttps://example.com/rss\thybrid\tadded\tabc123\tv2:deadbeef\t1700000000\n\
 F\thttps://example.com/rss\toldxt\tadded\t\txt:[\"urn:btmh:1220abcd\"]\t1700000000\n\
-N\tv2:deadbeef\n\
-N\txt:[\"urn:btmh:1220abcd\"]\n";
+N\tv2:deadbeef\n";
         std::fs::write(&path, text).unwrap();
         let mut cache = Cache::new(Some(&path)).unwrap();
         let items = cache.get("https://example.com/rss");
         assert_eq!(items["v2only"].status, CacheStatus::Skipped);
         assert_eq!(items["hybrid"].status, CacheStatus::Added);
         assert_eq!(items["hybrid"].hashes, vec!["abc123"]);
-        assert!(items["hybrid"].no_hash_key.is_none());
         assert_eq!(items["oldxt"].status, CacheStatus::Skipped);
-        assert!(cache.all_no_hash_keys().is_empty());
+        assert!(cache.all_info_hashes().contains("abc123"));
         assert!(cache.dirty_disk.get());
         let _ = std::fs::remove_file(&path);
     }
@@ -1130,35 +1006,20 @@ N\txt:[\"urn:btmh:1220abcd\"]\n";
             loaded.data["https://example.com/rss"].items["g1"].status,
             CacheStatus::Added
         );
+        assert_eq!(
+            loaded.data["https://example.com/rss"].items["g2"].status,
+            CacheStatus::Skipped
+        );
         assert!(loaded.seen_hashes.contains("abc123"));
-        assert!(loaded
-            .seen_no_hash
-            .contains("legacy:https://example.com/rss:g2"));
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn recorded_seen_hash_survives_item_removal() {
         let mut cache = test_cache();
-        cache.record_seen_hashes(&["keephash".into()], &[]);
+        cache.record_seen_hashes(&["keephash".into()]);
         let hashes = cache.all_info_hashes();
         assert!(hashes.contains("keephash"));
-    }
-
-    #[test]
-    fn no_hash_keys_are_global_and_separate_from_info_hashes() {
-        let mut cache = test_cache();
-        let mut added = HashMap::new();
-        added.insert(
-            "g1".to_owned(),
-            CacheItem::added(vec![], Some("xt:[\"urn:btmh:1220abcd\"]".into())),
-        );
-        cache.apply_items("feed", &added);
-
-        assert!(cache.all_info_hashes().is_empty());
-        assert!(cache
-            .all_no_hash_keys()
-            .contains("xt:[\"urn:btmh:1220abcd\"]"));
     }
 
     #[test]
@@ -1213,10 +1074,8 @@ N\txt:[\"urn:btmh:1220abcd\"]\n";
         let items = cache.get("https://example.com/rss");
         assert_eq!(items["g1"].status, CacheStatus::Added);
         assert_eq!(items["g1"].hashes, vec!["abc123"]);
-        assert_eq!(items["g2"].status, CacheStatus::Added);
-        assert!(items["g2"].no_hash_key.is_some());
+        assert_eq!(items["g2"].status, CacheStatus::Skipped);
         assert!(cache.all_info_hashes().contains("abc123"));
-        assert_eq!(cache.all_no_hash_keys().len(), 1);
 
         cache.flush();
         let text = std::fs::read_to_string(&path).unwrap();
