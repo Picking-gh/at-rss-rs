@@ -331,6 +331,25 @@ fn path_matches(configured: Option<&str>, actual: Option<&str>) -> bool {
     }
 }
 
+/// Formats a short, single-line suffix for HTTP error responses so downloader
+/// error messages include the upstream body without flooding logs or allowing
+/// control characters into log output.
+fn http_error_body_suffix(body: &str) -> String {
+    let sanitized: String = body
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = sanitized.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut snippet: String = trimmed.chars().take(200).collect();
+    if trimmed.chars().count() > 200 {
+        snippet.push('…');
+    }
+    format!(": {snippet}")
+}
+
 async fn transmission_has_torrent(
     client: &reqwest::Client,
     rpc_url: &str,
@@ -434,6 +453,15 @@ async fn aria2c_call<T: serde::de::DeserializeOwned>(
 
     let status = resp.status();
     if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        if let Ok(parsed) = serde_json::from_str::<Aria2Response>(&body) {
+            if let Some(err) = parsed.error {
+                return Err(anyhow::anyhow!(
+                    "aria2c ({method}) status {status}: {}",
+                    err.message
+                ));
+            }
+        }
         return Err(anyhow::anyhow!("aria2c ({method}) status {status}"));
     }
 
@@ -592,7 +620,11 @@ async fn tr_call<T: Serialize>(
             .map_err(|e| anyhow::anyhow!("transmission response ({method}) read: {e}"))?;
 
         if !status.is_success() {
-            return Err(anyhow::anyhow!("transmission ({method}) status {status}"));
+            let body_text = String::from_utf8_lossy(&body_bytes);
+            let suffix = http_error_body_suffix(&body_text);
+            return Err(anyhow::anyhow!(
+                "transmission ({method}) status {status}{suffix}"
+            ));
         }
 
         let resp: TrResponse = serde_json::from_slice(&body_bytes)
@@ -742,8 +774,10 @@ async fn qbittorrent_ensure_login(
     }
 
     if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let suffix = http_error_body_suffix(&body);
         return Err(anyhow::anyhow!(
-            "qbittorrent login failed with status {status}"
+            "qbittorrent login failed with status {status}{suffix}"
         ));
     }
 
@@ -796,8 +830,9 @@ async fn check_qbt_response(resp: reqwest::Response, action: &str) -> anyhow::Re
         .await
         .map_err(|e| anyhow::anyhow!("qbittorrent {action} response read: {e}"))?;
     if !status.is_success() {
+        let suffix = http_error_body_suffix(&body);
         return Err(anyhow::anyhow!(
-            "qbittorrent {action} failed with status {status}"
+            "qbittorrent {action} failed with status {status}{suffix}"
         ));
     }
     if qbt_response_failed(&body) {
@@ -856,7 +891,7 @@ async fn add_qbittorrent(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct QbtTorrentInfo {
     /// Torrent ID returned by qBittorrent.
     hash: String,
@@ -892,10 +927,12 @@ async fn qbt_torrents_info(
             qbittorrent_ensure_login(client, rpc_url, username, password, sid).await?;
             continue;
         }
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let suffix = http_error_body_suffix(&body);
             return Err(anyhow::anyhow!(
-                "qbittorrent cleanup info failed with status {}",
-                resp.status()
+                "qbittorrent cleanup info failed with status {status}{suffix}"
             ));
         }
         return resp
@@ -1185,5 +1222,129 @@ mod tests {
         };
         let gid: String = aria2_result("aria2.addUri", body).unwrap();
         assert_eq!(gid, "2089b05ecca3d829");
+    }
+
+    #[tokio::test]
+    async fn aria2_http_error_includes_jsonrpc_message() {
+        async fn unauthorized() -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": "qat-rss",
+                    "error": {"code": 1, "message": "Unauthorized"}
+                })),
+            )
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route("/jsonrpc", axum::routing::post(unauthorized));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        crate::install_crypto_provider();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = aria2c_call::<serde_json::Value>(
+            &client,
+            &format!("http://{addr}/jsonrpc"),
+            "",
+            "aria2.tellStopped",
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("400 Bad Request"), "{msg}");
+        assert!(msg.contains("Unauthorized"), "{msg}");
+        handle.abort();
+    }
+
+    #[test]
+    fn http_error_body_suffix_sanitizes_and_truncates() {
+        assert_eq!(http_error_body_suffix("  \n\t "), "");
+        assert_eq!(
+            http_error_body_suffix("\u{feff}Invalid\ncredentials\r\n"),
+            ": Invalid credentials"
+        );
+        let long = "x".repeat(250);
+        let suffix = http_error_body_suffix(&long);
+        assert!(suffix.starts_with(": x"));
+        assert!(suffix.ends_with('…'));
+        assert_eq!(suffix.chars().count(), 2 + 200 + 1);
+    }
+
+    #[tokio::test]
+    async fn transmission_http_error_includes_response_body() {
+        async fn unauthorized() -> (axum::http::StatusCode, &'static str) {
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                "Invalid username or password",
+            )
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route("/rpc", axum::routing::post(unauthorized));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        crate::install_crypto_provider();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = tr_call::<serde_json::Value>(
+            &client,
+            &format!("http://{addr}/rpc"),
+            &Mutex::new(None),
+            &None,
+            "torrent-get",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("401 Unauthorized"), "{err}");
+        assert!(err.contains("Invalid username or password"), "{err}");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn qbittorrent_http_errors_include_response_body() {
+        async fn info_error() -> (axum::http::StatusCode, &'static str) {
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "disk full")
+        }
+        async fn add_error() -> (axum::http::StatusCode, &'static str) {
+            (axum::http::StatusCode::FORBIDDEN, "Forbidden")
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route("/api/v2/torrents/info", axum::routing::get(info_error))
+            .route("/api/v2/torrents/add", axum::routing::post(add_error));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        crate::install_crypto_provider();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+        let info_err = qbt_torrents_info(&client, &base, &None, &None, &Mutex::new(None))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(info_err.contains("500 Internal Server Error"), "{info_err}");
+        assert!(info_err.contains("disk full"), "{info_err}");
+
+        let resp = client
+            .post(format!("{base}/api/v2/torrents/add"))
+            .send()
+            .await
+            .unwrap();
+        let add_err = check_qbt_response(resp, "add torrent")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(add_err.contains("403 Forbidden"), "{add_err}");
+        assert!(add_err.contains("Forbidden"), "{add_err}");
+        handle.abort();
     }
 }
