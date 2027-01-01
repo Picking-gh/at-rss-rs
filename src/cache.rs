@@ -4,7 +4,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde::Deserialize;
@@ -12,6 +12,9 @@ use tracing::{debug, info, warn};
 
 const CACHE_HEADER_V3: &str = "# qat-rss cache v3";
 const LEGACY_NO_HASH_MARKER: &str = "!added-no-infohash";
+/// Negative URL results are retried after this long so a URL that starts
+/// serving a v1/hybrid torrent can recover without a process restart.
+const UNSUPPORTED_TORRENT_CACHE_TTL: Duration = Duration::from_secs(3600);
 
 /// Per-GUID processing state stored in a feed cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +104,18 @@ impl CacheItem {
     }
 }
 
+/// Cached result of downloading/parsing a `.torrent` URL in this process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TorrentUrlResult {
+    Hashes(Vec<String>),
+    UnsupportedV2Only,
+}
+
+struct CachedTorrentUrlResult {
+    result: TorrentUrlResult,
+    recorded_at: Instant,
+}
+
 /// Data stored for each feed URL.
 #[derive(Debug, Clone, Default)]
 pub struct FeedCache {
@@ -120,9 +135,11 @@ pub struct Cache {
     seen_hashes: HashSet<String>,
     /// Global set of canonical no-btih magnet identity keys.
     seen_no_hash: HashSet<String>,
-    /// In-memory URL→infohash cache for downloaded .torrent files, used to
+    /// In-memory URL→result cache for downloaded .torrent files, used to
     /// avoid re-downloading the same URL across candidates/poll cycles.
-    torrent_url_hashes: HashMap<String, Vec<String>>,
+    /// Positive hash results persist for the process lifetime; negative
+    /// `UnsupportedV2Only` results expire after `UNSUPPORTED_TORRENT_CACHE_TTL`.
+    torrent_url_results: HashMap<String, CachedTorrentUrlResult>,
     file_path: PathBuf,
     /// Lazily rebuilt snapshot of `seen_hashes`.
     info_hashes: Arc<HashSet<String>>,
@@ -183,7 +200,7 @@ impl Cache {
             data: loaded.data,
             seen_hashes: loaded.seen_hashes,
             seen_no_hash: loaded.seen_no_hash,
-            torrent_url_hashes: HashMap::new(),
+            torrent_url_results: HashMap::new(),
             file_path,
             info_hashes: Arc::new(HashSet::new()),
             no_hash_keys: Arc::new(HashSet::new()),
@@ -273,18 +290,54 @@ impl Cache {
         }
     }
 
-    pub fn get_torrent_hashes(&self, url: &str) -> Option<Vec<String>> {
-        self.torrent_url_hashes.get(url).cloned()
+    pub fn get_torrent_url_result(&mut self, url: &str) -> Option<TorrentUrlResult> {
+        let expired = self.torrent_url_results.get(url).is_some_and(|entry| {
+            matches!(entry.result, TorrentUrlResult::UnsupportedV2Only)
+                && entry.recorded_at.elapsed() >= UNSUPPORTED_TORRENT_CACHE_TTL
+        });
+        if expired {
+            self.torrent_url_results.remove(url);
+            return None;
+        }
+        self.torrent_url_results
+            .get(url)
+            .map(|entry| entry.result.clone())
     }
 
-    pub fn record_torrent_hashes(&mut self, url: &str, hashes: &[String]) {
-        if hashes.is_empty() {
-            return;
-        }
-        let entry = self.torrent_url_hashes.entry(url.to_owned()).or_default();
-        for hash in hashes {
-            if !entry.contains(hash) {
-                entry.push(hash.clone());
+    pub fn record_torrent_url_result(&mut self, url: &str, result: &TorrentUrlResult) {
+        let recorded_at = Instant::now();
+        match result {
+            TorrentUrlResult::Hashes(hashes) if hashes.is_empty() => {}
+            TorrentUrlResult::Hashes(hashes) => {
+                let entry = self
+                    .torrent_url_results
+                    .entry(url.to_owned())
+                    .or_insert_with(|| CachedTorrentUrlResult {
+                        result: TorrentUrlResult::Hashes(Vec::new()),
+                        recorded_at,
+                    });
+                entry.recorded_at = recorded_at;
+                match &mut entry.result {
+                    TorrentUrlResult::Hashes(existing) => {
+                        for hash in hashes {
+                            if !existing.contains(hash) {
+                                existing.push(hash.clone());
+                            }
+                        }
+                    }
+                    TorrentUrlResult::UnsupportedV2Only => {
+                        entry.result = TorrentUrlResult::Hashes(hashes.clone());
+                    }
+                }
+            }
+            TorrentUrlResult::UnsupportedV2Only => {
+                self.torrent_url_results.insert(
+                    url.to_owned(),
+                    CachedTorrentUrlResult {
+                        result: TorrentUrlResult::UnsupportedV2Only,
+                        recorded_at,
+                    },
+                );
             }
         }
     }
@@ -497,7 +550,77 @@ fn load_cache_file(path: &Path) -> LoadedCache {
         }
     }
 
-    // Ensure the global sets are consistent with persisted Added items.
+    if sanitize_legacy_v2_cache(&mut loaded) {
+        loaded.needs_rewrite = true;
+    }
+    rebuild_seen_sets_from_added(&mut loaded);
+
+    if errors > 0 {
+        warn!(errors, path = %path.display(), "skipped malformed cache lines");
+        let backup = path.with_extension("corrupt");
+        match std::fs::copy(path, &backup) {
+            Ok(_) => warn!(path = %backup.display(), "backed up malformed cache file"),
+            Err(e) => warn!(%e, "failed to back up malformed cache file"),
+        }
+    }
+    info!(
+        entries = loaded.data.values().map(|fc| fc.items.len()).sum::<usize>(),
+        hashes = loaded.seen_hashes.len(),
+        no_hash_keys = loaded.seen_no_hash.len(),
+        "loaded cache from text format"
+    );
+
+    loaded
+}
+
+/// True for obsolete BitTorrent v2 identity keys left by older builds:
+/// either the temporary `v2:<sha256>` format or the older
+/// `xt:["urn:btmh:..."]` canonical xt format.
+fn is_legacy_v2_identity(key: &str) -> bool {
+    if key.starts_with("v2:") {
+        return true;
+    }
+    let lower = key.to_ascii_lowercase();
+    (lower.starts_with("xt:[") && lower.contains("urn:btmh:"))
+        || (lower.starts_with("uri:magnet:") && lower.contains("xt=urn:btmh:"))
+}
+
+/// Drop identities left over from older builds that briefly supported
+/// BitTorrent v2 identities. v2-only Added entries become Skipped; hybrid
+/// entries keep their v1 hashes but lose the obsolete v2 key.
+fn sanitize_legacy_v2_cache(loaded: &mut LoadedCache) -> bool {
+    let mut changed = false;
+    let before = loaded.seen_no_hash.len();
+    loaded
+        .seen_no_hash
+        .retain(|key| !is_legacy_v2_identity(key));
+    if loaded.seen_no_hash.len() != before {
+        changed = true;
+    }
+    for fc in loaded.data.values_mut() {
+        for item in fc.items.values_mut() {
+            let has_v2_key = item
+                .no_hash_key
+                .as_deref()
+                .is_some_and(is_legacy_v2_identity);
+            if !has_v2_key {
+                continue;
+            }
+            changed = true;
+            if item.status == CacheStatus::Added && item.hashes.is_empty() {
+                let timestamp = item.timestamp;
+                *item = CacheItem::skipped();
+                item.timestamp = timestamp;
+            } else {
+                item.no_hash_key = None;
+            }
+        }
+    }
+    changed
+}
+
+/// Ensure the global seen sets are consistent with persisted Added items.
+fn rebuild_seen_sets_from_added(loaded: &mut LoadedCache) {
     let item_records: Vec<(String, CacheItem)> = loaded
         .data
         .values()
@@ -517,23 +640,6 @@ fn load_cache_file(path: &Path) -> LoadedCache {
             }
         }
     }
-
-    if errors > 0 {
-        warn!(errors, path = %path.display(), "skipped malformed cache lines");
-        let backup = path.with_extension("corrupt");
-        match std::fs::copy(path, &backup) {
-            Ok(_) => warn!(path = %backup.display(), "backed up malformed cache file"),
-            Err(e) => warn!(%e, "failed to back up malformed cache file"),
-        }
-    }
-    info!(
-        entries = loaded.data.values().map(|fc| fc.items.len()).sum::<usize>(),
-        hashes = loaded.seen_hashes.len(),
-        no_hash_keys = loaded.seen_no_hash.len(),
-        "loaded cache from text format"
-    );
-
-    loaded
 }
 
 fn parse_v3_line(line: &str, loaded: &mut LoadedCache) -> bool {
@@ -783,6 +889,8 @@ fn load_json_cache(path: &Path) -> LoadedCache {
             entry.items.insert(guid, item);
         }
     }
+    let _ = sanitize_legacy_v2_cache(&mut loaded);
+    rebuild_seen_sets_from_added(&mut loaded);
     loaded
 }
 
@@ -816,7 +924,7 @@ mod tests {
             data: HashMap::new(),
             seen_hashes: HashSet::new(),
             seen_no_hash: HashSet::new(),
-            torrent_url_hashes: HashMap::new(),
+            torrent_url_results: HashMap::new(),
             file_path: PathBuf::from("/dev/null"),
             info_hashes: Arc::new(HashSet::new()),
             no_hash_keys: Arc::new(HashSet::new()),
@@ -917,17 +1025,116 @@ mod tests {
     }
 
     #[test]
-    fn torrent_url_hashes_are_cached_in_memory() {
+    fn torrent_url_results_are_cached_in_memory() {
         let mut cache = test_cache();
         assert!(cache
-            .get_torrent_hashes("https://example.com/a.torrent")
+            .get_torrent_url_result("https://example.com/a.torrent")
             .is_none());
-        cache.record_torrent_hashes("https://example.com/a.torrent", &["abc".into()]);
+        cache.record_torrent_url_result(
+            "https://example.com/a.torrent",
+            &TorrentUrlResult::Hashes(vec!["abc".into()]),
+        );
         assert_eq!(
-            cache.get_torrent_hashes("https://example.com/a.torrent"),
-            Some(vec!["abc".to_owned()])
+            cache.get_torrent_url_result("https://example.com/a.torrent"),
+            Some(TorrentUrlResult::Hashes(vec!["abc".to_owned()]))
+        );
+        cache.record_torrent_url_result(
+            "https://example.com/b.torrent",
+            &TorrentUrlResult::UnsupportedV2Only,
+        );
+        assert_eq!(
+            cache.get_torrent_url_result("https://example.com/b.torrent"),
+            Some(TorrentUrlResult::UnsupportedV2Only)
         );
         assert!(!cache.dirty_disk.get());
+    }
+
+    #[test]
+    fn torrent_url_result_overwrites_negative_cache_and_expires() {
+        let mut cache = test_cache();
+        let url = "https://example.com/a.torrent";
+        cache.record_torrent_url_result(url, &TorrentUrlResult::UnsupportedV2Only);
+        assert_eq!(
+            cache.get_torrent_url_result(url),
+            Some(TorrentUrlResult::UnsupportedV2Only)
+        );
+        cache.record_torrent_url_result(url, &TorrentUrlResult::Hashes(vec!["abc".into()]));
+        assert_eq!(
+            cache.get_torrent_url_result(url),
+            Some(TorrentUrlResult::Hashes(vec!["abc".into()]))
+        );
+
+        cache.torrent_url_results.get_mut(url).unwrap().result =
+            TorrentUrlResult::UnsupportedV2Only;
+        cache.torrent_url_results.get_mut(url).unwrap().recorded_at =
+            Instant::now() - UNSUPPORTED_TORRENT_CACHE_TTL - Duration::from_secs(1);
+        assert!(cache.get_torrent_url_result(url).is_none());
+    }
+
+    #[test]
+    fn generic_magnet_keys_containing_btmh_text_are_not_sanitized() {
+        let mut cache = test_cache();
+        let mut items = HashMap::new();
+        items.insert(
+            "g1".to_owned(),
+            CacheItem::added(vec![], Some("uri:magnet:?dn=urn:btmh:not-an-xt".into())),
+        );
+        cache.apply_items("feed", &items);
+        let mut loaded = LoadedCache {
+            data: cache.data,
+            seen_hashes: cache.seen_hashes,
+            seen_no_hash: cache.seen_no_hash,
+            needs_rewrite: false,
+        };
+        assert!(!sanitize_legacy_v2_cache(&mut loaded));
+        assert_eq!(loaded.data["feed"].items["g1"].status, CacheStatus::Added);
+    }
+
+    #[test]
+    fn legacy_v2_identities_are_cleaned_up_on_load() {
+        let path = temp_path("legacy-v2-id");
+        let text = "# qat-rss cache v3\n\
+F\thttps://example.com/rss\tv2only\tadded\t\tv2:deadbeef\t1700000000\n\
+F\thttps://example.com/rss\thybrid\tadded\tabc123\tv2:deadbeef\t1700000000\n\
+F\thttps://example.com/rss\toldxt\tadded\t\txt:[\"urn:btmh:1220abcd\"]\t1700000000\n\
+N\tv2:deadbeef\n\
+N\txt:[\"urn:btmh:1220abcd\"]\n";
+        std::fs::write(&path, text).unwrap();
+        let mut cache = Cache::new(Some(&path)).unwrap();
+        let items = cache.get("https://example.com/rss");
+        assert_eq!(items["v2only"].status, CacheStatus::Skipped);
+        assert_eq!(items["hybrid"].status, CacheStatus::Added);
+        assert_eq!(items["hybrid"].hashes, vec!["abc123"]);
+        assert!(items["hybrid"].no_hash_key.is_none());
+        assert_eq!(items["oldxt"].status, CacheStatus::Skipped);
+        assert!(cache.all_no_hash_keys().is_empty());
+        assert!(cache.dirty_disk.get());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn json_cache_migration_rebuilds_global_seen_sets() {
+        let path = temp_path("json-migration");
+        let json = r#"{
+            "https://example.com/rss": {
+                "items": {
+                    "g1": ["abc123"],
+                    "g2": ["!added-no-infohash"]
+                },
+                "timestamp": 1700000000
+            }
+        }"#;
+        std::fs::write(&path, json).unwrap();
+        let loaded = load_json_cache(&path);
+        assert_eq!(
+            loaded.data["https://example.com/rss"].items["g1"].status,
+            CacheStatus::Added
+        );
+        assert!(loaded.seen_hashes.contains("abc123"));
+        assert!(loaded
+            .seen_no_hash
+            .contains("legacy:https://example.com/rss:g2"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

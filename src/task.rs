@@ -4,7 +4,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    cache::{Cache, CacheItem, CacheStatus},
+    cache::{Cache, CacheItem, CacheStatus, TorrentUrlResult},
     config::ParsedTask,
     downloader::DownloaderClient,
     feed::{
@@ -298,9 +298,15 @@ async fn do_fetch(
                                 torrents_to_add.push((guid.clone(), item));
                             }
                             EntryCandidate::FetchTorrent(url) => {
-                                let cached_url = { cache.lock().await.get_torrent_hashes(&url) };
+                                let cached_url =
+                                    { cache.lock().await.get_torrent_url_result(&url) };
                                 let downloaded = match cached_url {
-                                    Some(hashes) => TorrentDownload::Found(hashes),
+                                    Some(TorrentUrlResult::Hashes(hashes)) => {
+                                        TorrentDownload::Found(hashes)
+                                    }
+                                    Some(TorrentUrlResult::UnsupportedV2Only) => {
+                                        TorrentDownload::UnsupportedV2Only
+                                    }
                                     None => {
                                         let result = feed::download_torrent(
                                             http_client,
@@ -308,13 +314,22 @@ async fn do_fetch(
                                             task.allow_private_network,
                                         )
                                         .await;
-                                        if let TorrentDownload::Found(ref hashes) = result {
-                                            if !hashes.is_empty() {
-                                                cache
-                                                    .lock()
-                                                    .await
-                                                    .record_torrent_hashes(&url, hashes);
+                                        match &result {
+                                            TorrentDownload::Found(hashes)
+                                                if !hashes.is_empty() =>
+                                            {
+                                                cache.lock().await.record_torrent_url_result(
+                                                    &url,
+                                                    &TorrentUrlResult::Hashes(hashes.clone()),
+                                                );
                                             }
+                                            TorrentDownload::UnsupportedV2Only => {
+                                                cache.lock().await.record_torrent_url_result(
+                                                    &url,
+                                                    &TorrentUrlResult::UnsupportedV2Only,
+                                                );
+                                            }
+                                            _ => {}
                                         }
                                         result
                                     }
@@ -585,6 +600,38 @@ mod tests {
         (format!("http://{addr}/feed"), handle)
     }
 
+    async fn spawn_torrent_bytes(
+        body: Vec<u8>,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state_calls = calls.clone();
+        let app = Router::new().route(
+            "/torrent",
+            axum::routing::get(move || {
+                let body = body.clone();
+                let calls = state_calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    body
+                }
+            }),
+        );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/torrent"), calls, handle)
+    }
+
+    fn v2_only_torrent_bytes_fixture() -> Vec<u8> {
+        let info = b"d12:meta versioni2e4:name1:ae";
+        let mut torrent = b"d4:info".to_vec();
+        torrent.extend_from_slice(info);
+        torrent.push(b'e');
+        torrent
+    }
+
     fn feed_xml(title: &str) -> String {
         format!(
             r#"<rss version="2.0"><channel><title>t</title><item><title>{title}</title><guid>g1</guid><link>magnet:?xt=urn:btih:{HASH}</link></item></channel></rss>"#
@@ -750,6 +797,59 @@ mod tests {
 
         feed_handle.abort();
         aria_handle.abort();
+        let _ = std::fs::remove_file(&cache_path);
+    }
+
+    #[tokio::test]
+    async fn v2_only_torrent_is_cached_skipped_and_not_redownloaded() {
+        let torrent_bytes = v2_only_torrent_bytes_fixture();
+        let (torrent_url, torrent_calls, torrent_handle) = spawn_torrent_bytes(torrent_bytes).await;
+        let feed = format!(
+            r#"<rss version="2.0"><channel><title>t</title><item><title>Show 1080p</title><guid>g1</guid><enclosure url="{torrent_url}" type="application/x-bittorrent"/></item></channel></rss>"#
+        );
+        let (feed_url, feed_handle) = spawn_feed(feed).await;
+        let (aria_url, add_calls, aria_handle) = spawn_aria2(false).await;
+        let cache_path = temp_cache_path();
+        let cache = Arc::new(Mutex::new(Cache::new(Some(&cache_path)).unwrap()));
+
+        let client = http_client();
+        let mut task = build_task(&feed_url, &aria_url, false);
+        task.execute(&cache, &client).await;
+
+        let item = cache.lock().await.get(&feed_url).remove("g1").unwrap();
+        assert_eq!(item.status, CacheStatus::Skipped);
+        assert_eq!(add_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(torrent_calls.load(Ordering::SeqCst), 1);
+
+        // Normal poll trusts the cached Skipped marker and does not re-download.
+        task.execute(&cache, &client).await;
+        assert_eq!(torrent_calls.load(Ordering::SeqCst), 1);
+
+        // Reload/re-evaluation in the same process reuses the in-memory
+        // negative URL result, so it still does not re-download.
+        task.first_fetch = true;
+        task.execute(&cache, &client).await;
+        assert_eq!(torrent_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cache.lock().await.get(&feed_url)["g1"].status,
+            CacheStatus::Skipped
+        );
+
+        // A fresh process loses the in-memory negative result and re-checks the
+        // URL once, but still records it as skipped and never adds it.
+        let restarted_cache = Arc::new(Mutex::new(Cache::new(Some(&cache_path)).unwrap()));
+        let mut restarted_task = build_task(&feed_url, &aria_url, true);
+        restarted_task.execute(&restarted_cache, &client).await;
+        assert_eq!(torrent_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(add_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            restarted_cache.lock().await.get(&feed_url)["g1"].status,
+            CacheStatus::Skipped
+        );
+
+        feed_handle.abort();
+        aria_handle.abort();
+        torrent_handle.abort();
         let _ = std::fs::remove_file(&cache_path);
     }
 }

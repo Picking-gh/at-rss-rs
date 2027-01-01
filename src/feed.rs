@@ -79,8 +79,16 @@ async fn read_body_limited(
     Ok(body)
 }
 
+fn is_magnet_url(url: &str) -> bool {
+    strip_ascii_prefix_ignore_case(url, "magnet:").is_some()
+}
+
+fn is_http_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+}
+
 fn is_torrent_url(url: &str) -> bool {
-    if url.starts_with("magnet:") {
+    if is_magnet_url(url) {
         return true;
     }
     match url::Url::parse(url) {
@@ -350,11 +358,17 @@ impl FeedParser {
 
     /// Process a detected torrent URL.
     fn handle_torrent_url(&self, url: &str, known_hashes: &HashSet<String>) -> UrlResult {
-        if url.starts_with("magnet:") {
+        if is_magnet_url(url) {
             let hashes = parse_magnet_url(url);
             if hashes.is_empty() {
                 if magnet_has_btmh_xt(url) {
                     warn!(magnet = %crate::ssrf::redact_url(url), "v2-only magnet is unsupported, skipping");
+                    return UrlResult::Skip;
+                }
+                if !magnet_has_xt_parameter(url) {
+                    // BEP 9: `xt` is the only mandatory parameter; parameter
+                    // names are case-sensitive in the URI query.
+                    warn!(magnet = %crate::ssrf::redact_url(url), "invalid magnet without xt parameter, skipping");
                     return UrlResult::Skip;
                 }
                 let no_hash_key = magnet_identity_key(url);
@@ -377,7 +391,7 @@ impl FeedParser {
             });
         }
 
-        if url.starts_with("http://") || url.starts_with("https://") {
+        if is_http_url(url) {
             // Try to extract an infohash from the URL (e.g. ?hash=xxx patterns)
             if let Some(hash) = extract_infohash_from_url(url) {
                 if known_hashes.contains(&hash) {
@@ -538,15 +552,32 @@ fn extract_infohash_from_url(url_str: &str) -> Option<String> {
     None
 }
 
+fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix = prefix.as_bytes();
+    if value.len() < prefix.len() {
+        return None;
+    }
+    if !value.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    Some(&value[prefix.len()..])
+}
+
+fn magnet_has_xt_parameter(uri: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return false;
+    };
+    parsed
+        .query_pairs()
+        .any(|(key, value)| key == "xt" && !value.trim().is_empty())
+}
+
 fn magnet_has_btmh_xt(uri: &str) -> bool {
     let Ok(parsed) = url::Url::parse(uri) else {
         return false;
     };
-    const PREFIX: &[u8] = b"urn:btmh:";
     parsed.query_pairs().any(|(key, value)| {
-        key == "xt"
-            && value.len() >= PREFIX.len()
-            && value.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+        key == "xt" && strip_ascii_prefix_ignore_case(&value, "urn:btmh:").is_some()
     })
 }
 
@@ -583,9 +614,9 @@ fn parse_magnet_url(uri: &str) -> Vec<String> {
         Err(_) => return Vec::new(),
     };
     let mut hashes = Vec::new();
-    for xt in parsed.query_pairs() {
-        if xt.0 == "xt" {
-            if let Some(hash) = xt.1.strip_prefix("urn:btih:") {
+    for (key, value) in parsed.query_pairs() {
+        if key == "xt" {
+            if let Some(hash) = strip_ascii_prefix_ignore_case(&value, "urn:btih:") {
                 // query_pairs already does %-decoding
                 if let Ok(h) = normalize_infohash(hash) {
                     hashes.push(h);
@@ -783,6 +814,91 @@ mod tests {
                 assert_eq!(hashes, vec![h1, h2]);
             }
             _ => panic!("expected candidates"),
+        }
+    }
+
+    #[test]
+    fn magnet_urn_prefixes_are_case_insensitive() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let magnet = format!("magnet:?xt=URN:BTIH:{}", hash.to_uppercase());
+        assert_eq!(parse_magnet_url(&magnet), vec![hash.to_owned()]);
+        let upper_scheme = format!("MAGNET:?xt=URN:BTIH:{}", hash.to_uppercase());
+        assert!(is_magnet_url(&upper_scheme));
+        assert!(is_torrent_url(&upper_scheme));
+        assert_eq!(parse_magnet_url(&upper_scheme), vec![hash.to_owned()]);
+        let v2 = format!(
+            "magnet:?xt=URN:BTMH:1220{}",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_uppercase()
+        );
+        assert!(magnet_has_btmh_xt(&v2));
+        assert!(parse_magnet_url(&v2).is_empty());
+    }
+
+    #[test]
+    fn magnet_parameter_names_are_case_sensitive() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let upper_key = format!("magnet:?XT=urn:btih:{}", hash.to_uppercase());
+        assert!(parse_magnet_url(&upper_key).is_empty());
+        assert!(!magnet_has_xt_parameter(&upper_key));
+
+        assert!(!magnet_has_xt_parameter("magnet:?xt=&dn=foo"));
+        assert!(!magnet_has_xt_parameter("magnet:?xt=%20%20&dn=foo"));
+        assert!(magnet_has_xt_parameter(&format!(
+            "magnet:?xt=urn:btih:{}",
+            hash.to_uppercase()
+        )));
+
+        let xml = format!(
+            r#"<rss version="2.0"><channel><title>t</title><item><title>e</title><guid>g</guid><link>{upper_key}</link></item></channel></rss>"#
+        );
+        let feed = feed_rs::parser::parse(xml.as_bytes()).unwrap();
+        let entry = &feed.entries[0];
+        let parser = FeedParser {
+            items: vec![],
+            filter: None,
+            extracter: None,
+        };
+        match parser.evaluate_entry(entry, &HashSet::new()) {
+            EntryAction::Skip(hashes) => assert!(hashes.is_empty()),
+            EntryAction::Candidates(_) => panic!("invalid magnet should be skipped"),
+        }
+    }
+
+    #[test]
+    fn empty_xt_magnet_is_skipped() {
+        let xml = r#"<rss version="2.0"><channel><title>t</title><item><title>e</title><guid>g</guid><link>magnet:?xt=&amp;dn=foo</link></item></channel></rss>"#;
+        let feed = feed_rs::parser::parse(xml.as_bytes()).unwrap();
+        let entry = &feed.entries[0];
+        let parser = FeedParser {
+            items: vec![],
+            filter: None,
+            extracter: None,
+        };
+        match parser.evaluate_entry(entry, &HashSet::new()) {
+            EntryAction::Skip(hashes) => assert!(hashes.is_empty()),
+            EntryAction::Candidates(_) => panic!("magnet with empty xt should be skipped"),
+        }
+    }
+
+    #[test]
+    fn uppercase_http_scheme_torrent_link_is_handled() {
+        let xml = r#"<rss version="2.0"><channel><title>t</title><item><title>e</title><guid>g</guid><enclosure url="HTTP://example.com/a.torrent" type="application/x-bittorrent"/></item></channel></rss>"#;
+        let feed = feed_rs::parser::parse(xml.as_bytes()).unwrap();
+        let entry = &feed.entries[0];
+        let parser = FeedParser {
+            items: vec![],
+            filter: None,
+            extracter: None,
+        };
+        match parser.evaluate_entry(entry, &HashSet::new()) {
+            EntryAction::Candidates(items) => {
+                assert_eq!(items.len(), 1);
+                assert!(matches!(
+                    &items[0],
+                    EntryCandidate::FetchTorrent(url) if url.eq_ignore_ascii_case("HTTP://example.com/a.torrent")
+                ));
+            }
+            _ => panic!("uppercase HTTP scheme should produce a candidate"),
         }
     }
 

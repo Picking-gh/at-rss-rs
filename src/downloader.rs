@@ -999,6 +999,111 @@ async fn qbittorrent_cleanup(
 mod tests {
     use super::*;
 
+    #[derive(Clone)]
+    struct FakeAriaState {
+        items: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        removed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn fake_aria_cleanup(
+        axum::extract::State(state): axum::extract::State<FakeAriaState>,
+        axum::Json(req): axum::Json<serde_json::Value>,
+    ) -> axum::Json<serde_json::Value> {
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = req
+            .get("params")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        match method {
+            "aria2.tellStopped" => {
+                let offset = params.first().and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let limit = params.get(1).and_then(|v| v.as_u64()).unwrap_or(1000) as usize;
+                let items = state.items.lock().unwrap();
+                let page: Vec<serde_json::Value> = items
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|(gid, dir)| serde_json::json!({"gid": gid, "dir": dir}))
+                    .collect();
+                axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": "qat-rss",
+                    "result": page
+                }))
+            }
+            "aria2.removeDownloadResult" => {
+                let Some(gid) = params.first().and_then(|v| v.as_str()) else {
+                    return axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": "qat-rss",
+                        "error": {"message": "missing gid"}
+                    }));
+                };
+                let before = state.items.lock().unwrap().len();
+                state.items.lock().unwrap().retain(|(id, _)| id != gid);
+                if state.items.lock().unwrap().len() != before {
+                    state
+                        .removed
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": "qat-rss",
+                    "result": "OK"
+                }))
+            }
+            _ => axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "qat-rss",
+                "error": {"message": "unexpected method"}
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn aria2_cleanup_deletes_all_matching_items_across_pages() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let mut items: Vec<(String, String)> = Vec::new();
+        for i in 0..1005 {
+            items.push((format!("g{i}"), "/match".into()));
+        }
+        for i in 0..5 {
+            items.push((format!("other{i}"), "/other".into()));
+        }
+        let state = FakeAriaState {
+            items: Arc::new(std::sync::Mutex::new(items)),
+            removed: Arc::new(AtomicUsize::new(0)),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route("/jsonrpc", axum::routing::post(fake_aria_cleanup))
+            .with_state(state.clone());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        crate::install_crypto_provider();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        aria2c_cleanup(
+            &client,
+            &format!("http://{addr}/jsonrpc"),
+            "",
+            &Some("/match".into()),
+        )
+        .await;
+
+        assert_eq!(state.removed.load(Ordering::SeqCst), 1005);
+        let remaining = state.items.lock().unwrap();
+        assert_eq!(remaining.len(), 5);
+        assert!(remaining.iter().all(|(_, dir)| dir == "/other"));
+        handle.abort();
+    }
+
     #[test]
     fn qbt_cleanup_only_removes_stopped_completed_torrents() {
         assert!(qbt_should_cleanup(1.0, "pausedUP"));

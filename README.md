@@ -124,10 +124,20 @@ contain a v1 `pieces` field are handled through their v1 SHA1 info-hash. Pure
 v2-only `.torrent` files (`meta version >= 2` without v1 `pieces`) and magnet
 links whose `xt` contains only `urn:btmh:` (no parseable `urn:btih:`) are
 treated as unsupported and skipped (cached as skipped entries so normal polls do
-not retry them). qat-rss does not compute or match v2
+not retry them). The in-memory negative URL result expires after one hour, so a
+URL that starts serving a v1/hybrid torrent can recover for newly seen GUIDs or
+on the next reload/restart re-evaluation; already-cached skipped GUIDs remain
+skipped on normal polls. qat-rss does not compute or match v2
 SHA-256 identities, and downloader presence checks only compare v1 hash fields
 (`infoHash` for aria2c, `hashString` for Transmission, `hash` / `infohash_v1`
-for qBittorrent).
+for qBittorrent). Hybrid presence checks on qBittorrent rely on the API exposing
+`infohash_v1`; builds that only return a v2-truncated `hash` field may not detect
+an already-added hybrid torrent after an ambiguous add error.
+
+Case handling follows the URI/URN specs: URL schemes (`HTTP`, `MAGNET`, ...) and
+URN prefixes (`urn:btih:` / `urn:btmh:`) are case-insensitive, while magnet
+query parameter names are case-sensitive (`xt` must be lowercase; unknown or
+wrong-case parameter names do not satisfy the required `xt` parameter).
 
 ### Log redaction
 

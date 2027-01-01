@@ -157,7 +157,7 @@ N\txt:["urn:sha1:abcd"]
 
 - `F` records store per-GUID processing state (`added` / `skipped` / `permanent`).
 - `H` records are a **global seen infohash set**, separate from GUID state, so updating a GUID to a different torrent never forgets old hashes.
-- `N` records are global canonical identity keys for magnet links without a parseable btih (sorted `xt` values, or full URI fallback); they are kept separate from infohashes and never treated as infohashes. No BitTorrent v2 hash semantics are used: pure v2-only `.torrent` files and `urn:btmh`-only magnets are unsupported and skipped, while hybrid `.torrent` files are handled through their v1 SHA1 info-hash.
+- `N` records are global canonical identity keys for magnet links without a parseable btih (sorted `xt` values, or full URI fallback); they are kept separate from infohashes and never treated as infohashes. No BitTorrent v2 hash semantics are used: pure v2-only `.torrent` files and `urn:btmh`-only magnets are unsupported and skipped, while hybrid `.torrent` files are handled through their v1 SHA1 info-hash. Legacy cache entries or `N` keys carrying obsolete v2 identities (`v2:` keys or older `xt:["urn:btmh:..."]` keys) are sanitized on load (v2-only Added items become Skipped; hybrid entries keep their v1 hashes and drop the v2 key); legacy JSON cache migration also rebuilds the global seen sets from Added items so migrated hashes are not added twice.
 - Legacy cache-format v2 text caches (`feed_url\tguid\thashes\ttimestamp`) and old JSON caches migrate on first load; the legacy `!added-no-infohash` marker becomes an `added` item with a legacy key.
 
 Why not JSON/SQLite?
@@ -189,7 +189,7 @@ provides interior mutability for `&self` methods without adding a nested Mutex.
 ### 5. Two-phase entry processing
 
 Step 1 (synchronous): evaluate entry → returns all `EntryCandidate`s found in the entry (all matching trick-mode hashes, all enclosure/link magnets and `.torrent` URLs).  
-Step 2 (async): download any `.torrent` candidate files. Downloads are processed serially per feed after entry evaluation; an in-memory URL→infohash cache avoids re-downloading the same `.torrent` URL across candidates and poll cycles within one process run. Pure v2-only torrents are marked unsupported and not added to downloaders.
+Step 2 (async): download any `.torrent` candidate files. Downloads are processed serially per feed after entry evaluation; an in-memory URL→result cache avoids re-downloading the same `.torrent` URL across candidates and poll cycles within one process run. It stores both parsed v1 hashes and the negative `UnsupportedV2Only` result. Positive hash entries live for the process lifetime; negative `UnsupportedV2Only` entries expire after one hour so a URL that starts serving a v1/hybrid torrent can recover for newly seen GUIDs or on the next re-evaluation pass (config reload/restart) without restarting the process. Already-cached GUIDs marked `skipped` remain skipped on normal polls by design; later `Hashes` results overwrite a negative entry. Pure v2-only torrents are marked unsupported and not added to downloaders.
 
 Benefits:
 - Entries evaluated without holding lock or consuming connections
@@ -205,7 +205,8 @@ qBittorrent `torrents/info`). If the torrent is already present, the add is
 treated as successful so timeout-after-accept does not trigger failover
 duplicates or endless retries. Presence checks use v1 hash fields only:
 aria2c `infoHash`, Transmission `hashString`, and qBittorrent `hash` /
-`infohash_v1`. Pure v2-only torrents are unsupported and never checked. Trick-
+`infohash_v1` (hybrid detection on older qBittorrent builds without `infohash_v1`
+is best-effort). Pure v2-only torrents are unsupported and never checked. Trick-
 mode extraction returns all matches from an entry in one pass, keeping
 re-evaluation idempotent.
 

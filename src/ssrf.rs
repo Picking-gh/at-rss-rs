@@ -103,7 +103,12 @@ pub fn redact_url(url_str: &str) -> String {
     };
     match parsed.scheme() {
         "http" | "https" => {
-            let host = parsed.host_str().unwrap_or("<unknown-host>");
+            let host = match parsed.host() {
+                Some(url::Host::Ipv6(ip)) => format!("[{ip}]"),
+                Some(url::Host::Ipv4(ip)) => ip.to_string(),
+                Some(url::Host::Domain(domain)) => domain.to_owned(),
+                None => "<unknown-host>".to_owned(),
+            };
             let mut out = format!("{}://{}", parsed.scheme(), host);
             if let Some(port) = parsed.port() {
                 out.push_str(&format!(":{port}"));
@@ -315,6 +320,10 @@ mod tests {
             "https://example.com/<redacted>"
         );
         assert_eq!(redact_url("ftp://example.com/secret"), "ftp:<redacted>");
+        assert_eq!(
+            redact_url("https://[2001:db8::1]:8443/path?x=1#frag"),
+            "https://[2001:db8::1]:8443/<redacted>?<redacted>#<redacted>"
+        );
     }
 
     struct DenyResolver;
