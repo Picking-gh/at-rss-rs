@@ -18,6 +18,7 @@ the Go version — static binary, zero runtime dependencies, ~5 MB.
 - Web UI with REST API for managing tasks, including per-task undo of unsaved changes
 - Bearer-token authentication for API
 - SSRF protection: feed/torrent URLs must resolve to public addresses; private/loopback/link-local targets and redirects are blocked
+- Log redaction: feed/torrent URLs omit query strings, fragments and opaque path tokens
 - Fully config-compatible with the Go version
 
 ## Installation
@@ -97,7 +98,7 @@ When `extracter` is present, the daemon extracts a hash from the specified RSS `
 using `pattern` (regex; capture group 1 is used when present, otherwise the full
 match), then constructs a `magnet:?xt=urn:btih:...` URI. All matches in an entry
 are processed in the same cycle. Valid tags: `title`, `link`, `description`,
-`enclosure`, `guid`.
+`enclosure`, `guid`; `link` and `enclosure` scan all matching links in the entry.
 
 ### URL infohash extraction
 
@@ -178,7 +179,8 @@ set for magnets without a parseable btih; legacy v2 text and JSON cache files ar
 migrated automatically when present. Cache keys are the exact configured feed URL
 and entry GUID; rotating feed URL tokens or non-stable GUIDs only affect per-GUID
 state (seen infohashes still deduplicate globally), so prefer stable feed URLs and
-GUIDs. Run only one daemon instance per cache file.
+GUIDs. The daemon locks a sibling `.lock` file on startup and refuses to start if
+another instance is already using the same cache.
 
 ## Memory usage
 
@@ -189,7 +191,8 @@ happens at a time. Memory footprint stabilizes after the initial cache warm-up.
 The shared feed/torrent client blocks private/loopback/link-local targets via
 SSRF protection and ignores environment HTTP(S) proxy variables (a proxy would
 resolve target hosts itself and bypass the resolver check); downloader RPC clients
-are separate and can still access LAN downloaders. Use `--allow-private-network` only when explicitly subscribing to
+are separate, also bypass environment proxies, and can still access LAN
+downloaders. Use `--allow-private-network` only when explicitly subscribing to
 local/LAN feeds.
 
 ## systemd

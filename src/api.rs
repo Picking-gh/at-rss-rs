@@ -307,6 +307,29 @@ fn merge_downloader_credentials(incoming: &mut [DownloaderConfig], existing: &[D
     }
 }
 
+const KNOWN_TASK_FIELDS: [&str; 5] = ["downloaders", "feeds", "filter", "extracter", "interval"];
+
+/// Preserve unknown top-level fields from an existing task YAML mapping when
+/// replacing it with a serialized TaskConfig (future/Go-compat fields).
+fn preserve_unknown_task_fields(existing: &serde_yaml::Value, incoming: &mut serde_yaml::Value) {
+    let (Some(existing_map), Some(incoming_map)) =
+        (existing.as_mapping(), incoming.as_mapping_mut())
+    else {
+        return;
+    };
+    for (key, value) in existing_map {
+        let Some(name) = key.as_str() else {
+            continue;
+        };
+        if KNOWN_TASK_FIELDS.contains(&name) {
+            continue;
+        }
+        if !incoming_map.contains_key(key) {
+            incoming_map.insert(key.clone(), value.clone());
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct CreateTaskRequest {
     name: String,
@@ -374,19 +397,19 @@ async fn update_task(
         .ok_or_else(|| AppError::not_found(format!("Task '{name}' not found")))?;
     // Preserve credentials from existing downloaders when the task is
     // structurally valid. An invalid existing task can still be replaced.
-    let existing_downloaders = serde_yaml::from_value::<crate::config::TaskConfig>(
-        existing_value.clone(),
-    )
-    .map(|tc| tc.downloaders)
-    .unwrap_or_default();
+    let existing_downloaders =
+        serde_yaml::from_value::<crate::config::TaskConfig>(existing_value.clone())
+            .map(|tc| tc.downloaders)
+            .unwrap_or_default();
 
     merge_downloader_credentials(&mut incoming.downloaders, &existing_downloaders);
     for dl in incoming.downloaders.iter_mut() {
         normalize_downloader_credentials(dl);
     }
 
-    let value = serde_yaml::to_value(&incoming)
+    let mut value = serde_yaml::to_value(&incoming)
         .map_err(|e| AppError::bad_request(format!("failed to serialize task config: {e}")))?;
+    preserve_unknown_task_fields(existing_value, &mut value);
     config.insert(name.clone(), value);
     config::write_config_values(&state.config_path, &config)?;
     // reload is triggered by the file watcher
@@ -545,6 +568,27 @@ mod tests {
         merge_downloader_credentials(&mut incoming, &existing);
         assert_eq!(incoming[0].username.as_deref(), Some("user1"));
         assert_eq!(incoming[1].username.as_deref(), Some("user2"));
+    }
+
+    #[test]
+    fn preserves_unknown_task_fields_on_update() {
+        let existing: serde_yaml::Value =
+            serde_yaml::from_str("customField: 42\nfeeds: [old]\n").unwrap();
+        let mut incoming: serde_yaml::Value = serde_yaml::from_str("feeds: [new]\n").unwrap();
+        preserve_unknown_task_fields(&existing, &mut incoming);
+        let map = incoming.as_mapping().unwrap();
+        assert_eq!(
+            map.get(serde_yaml::Value::String("customField".into()))
+                .and_then(|v| v.as_u64()),
+            Some(42)
+        );
+        assert_eq!(
+            map.get(serde_yaml::Value::String("feeds".into()))
+                .and_then(|v| v.as_sequence())
+                .and_then(|seq| seq.first())
+                .and_then(|v| v.as_str()),
+            Some("new")
+        );
     }
 
     #[test]

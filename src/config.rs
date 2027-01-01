@@ -124,16 +124,44 @@ pub struct FilterConfig {
     pub exclude: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExtracterConfig {
     pub tag: String,
     pub pattern: String,
 }
 
+/// Extracter with its regex compiled once at config-parse time.
+#[derive(Debug, Clone)]
+pub struct CompiledExtracter {
+    pub tag: String,
+    pub pattern: String,
+    pub re: regex::Regex,
+}
+
+impl CompiledExtracter {
+    pub fn new(tag: &str, pattern: &str) -> anyhow::Result<Self> {
+        let re = regex::Regex::new(pattern)
+            .map_err(|e| anyhow::anyhow!("invalid extracter pattern: {e}"))?;
+        Ok(Self {
+            tag: tag.to_lowercase(),
+            pattern: pattern.to_owned(),
+            re,
+        })
+    }
+}
+
+impl PartialEq for CompiledExtracter {
+    fn eq(&self, other: &Self) -> bool {
+        self.tag == other.tag && self.pattern == other.pattern
+    }
+}
+
+impl Eq for CompiledExtracter {}
+
 // ── Internal parsed config ──────────────────────────────────────────
 
 /// Full downloader configuration after parsing defaults and building the RPC URL.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedDownloader {
     pub rpc_type: String, // "aria2c", "transmission", or "qbittorrent"
     pub rpc_url: String,
@@ -158,20 +186,20 @@ pub enum IncludeFilter {
 }
 
 /// Pre-split filter keywords for O(1) evaluation (no split/trim per entry).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedFilterConfig {
     pub include: IncludeFilter,
     pub exclude: Vec<Vec<String>>,
 }
 
 /// A fully parsed task ready to be run.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedTask {
     pub name: String,
     pub feeds: Vec<String>,
     pub downloaders: Vec<ParsedDownloader>,
     pub filter: Option<ParsedFilterConfig>,
-    pub extracter: Option<ExtracterConfig>,
+    pub extracter: Option<CompiledExtracter>,
     pub interval_secs: u64,
 }
 
@@ -245,17 +273,22 @@ fn parse_task(name: String, tc: TaskConfig, cli_interval_min: u64) -> anyhow::Re
             anyhow::bail!("task {name:?}: feed URL must be an absolute http/https URL: {feed:?}");
         }
     }
-    if let Some(ext) = &tc.extracter {
-        let tag = ext.tag.to_lowercase();
-        if !matches!(
-            tag.as_str(),
-            "title" | "link" | "description" | "enclosure" | "guid"
-        ) {
-            anyhow::bail!("task {name:?}: unknown extracter tag {:?}", ext.tag);
+    let extracter = match &tc.extracter {
+        Some(ext) => {
+            let tag = ext.tag.to_lowercase();
+            if !matches!(
+                tag.as_str(),
+                "title" | "link" | "description" | "enclosure" | "guid"
+            ) {
+                anyhow::bail!("task {name:?}: unknown extracter tag {:?}", ext.tag);
+            }
+            Some(
+                CompiledExtracter::new(&tag, &ext.pattern)
+                    .map_err(|e| anyhow::anyhow!("task {name:?}: {e}"))?,
+            )
         }
-        regex::Regex::new(&ext.pattern)
-            .map_err(|e| anyhow::anyhow!("task {name:?}: invalid extracter pattern: {e}"))?;
-    }
+        None => None,
+    };
 
     let interval_min = tc.interval.unwrap_or(0);
     let interval_min = if interval_min > 0 {
@@ -288,7 +321,7 @@ fn parse_task(name: String, tc: TaskConfig, cli_interval_min: u64) -> anyhow::Re
         feeds: tc.feeds.0,
         downloaders,
         filter,
-        extracter: tc.extracter,
+        extracter,
         interval_secs,
     })
 }
@@ -452,9 +485,38 @@ fn apply_private_permissions(
 }
 
 fn write_config_yaml(path: &Path, yaml: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
     let tmp = path.with_extension("tmp");
     let existing_permissions = std::fs::metadata(path).ok().map(|m| m.permissions());
-    std::fs::write(&tmp, yaml)?;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)?;
+
+    let write_result = (|| -> anyhow::Result<()> {
+        file.write_all(yaml.as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     if let Err(e) = apply_private_permissions(&tmp, existing_permissions) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -463,6 +525,18 @@ fn write_config_yaml(path: &Path, yaml: &str) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         anyhow::anyhow!("failed to rename config file: {e}")
     })?;
+
+    #[cfg(unix)]
+    {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(dir_file) = std::fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+
     Ok(())
 }
 

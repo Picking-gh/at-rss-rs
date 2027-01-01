@@ -54,7 +54,7 @@ pub struct CacheItem {
     /// Canonical magnet identity key for entries without a parseable btih.
     pub no_hash_key: Option<String>,
     /// Last time this entry's marker was written/changed (unix seconds).
-    /// Used to expire skipped/permanent markers even on active feeds.
+    /// Used to expire permanent-failure markers even on active feeds.
     pub timestamp: u64,
 }
 
@@ -122,6 +122,9 @@ pub struct Cache {
     seen_hashes: HashSet<String>,
     /// Global set of canonical no-btih magnet identity keys.
     seen_no_hash: HashSet<String>,
+    /// In-memory URL→infohash cache for downloaded .torrent files, used to
+    /// avoid re-downloading the same URL across candidates/poll cycles.
+    torrent_url_hashes: HashMap<String, Vec<String>>,
     file_path: PathBuf,
     /// Lazily rebuilt snapshot of `seen_hashes`.
     info_hashes: Arc<HashSet<String>>,
@@ -182,6 +185,7 @@ impl Cache {
             data: loaded.data,
             seen_hashes: loaded.seen_hashes,
             seen_no_hash: loaded.seen_no_hash,
+            torrent_url_hashes: HashMap::new(),
             file_path,
             info_hashes: Arc::new(HashSet::new()),
             no_hash_keys: Arc::new(HashSet::new()),
@@ -189,6 +193,17 @@ impl Cache {
             dirty_disk: Cell::new(loaded.needs_rewrite),
         };
         Ok(cache)
+    }
+
+    /// Path of the lock file guarding the cache against concurrent daemon
+    /// instances. Must be resolved without touching migration state.
+    pub fn lock_path(cache_path: Option<&Path>) -> anyhow::Result<PathBuf> {
+        let cache_file = if let Some(path) = cache_path {
+            path.to_path_buf()
+        } else {
+            default_cache_dir()?.join("qat-rss-rs.cache")
+        };
+        Ok(cache_file.with_extension("lock"))
     }
 
     /// Get all cached items for a feed URL.
@@ -267,6 +282,22 @@ impl Cache {
                 self.dirty_hashes.set(true);
             }
             self.dirty_disk.set(true);
+        }
+    }
+
+    pub fn get_torrent_hashes(&self, url: &str) -> Option<Vec<String>> {
+        self.torrent_url_hashes.get(url).cloned()
+    }
+
+    pub fn record_torrent_hashes(&mut self, url: &str, hashes: &[String]) {
+        if hashes.is_empty() {
+            return;
+        }
+        let entry = self.torrent_url_hashes.entry(url.to_owned()).or_default();
+        for hash in hashes {
+            if !entry.contains(hash) {
+                entry.push(hash.clone());
+            }
         }
     }
 
@@ -633,6 +664,17 @@ fn save_cache_file(
     }
 
     let tmp = path.with_extension("tmp");
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?
+    };
+    #[cfg(not(unix))]
     let mut file = std::fs::File::create(&tmp)?;
 
     writeln!(file, "{CACHE_HEADER_V3}")?;
@@ -803,6 +845,7 @@ mod tests {
             data: HashMap::new(),
             seen_hashes: HashSet::new(),
             seen_no_hash: HashSet::new(),
+            torrent_url_hashes: HashMap::new(),
             file_path: PathBuf::from("/dev/null"),
             info_hashes: Arc::new(HashSet::new()),
             no_hash_keys: Arc::new(HashSet::new()),
@@ -900,6 +943,20 @@ mod tests {
         cache.remove_item("feed", "g1");
         assert!(!cache.get("feed").contains_key("g1"));
         assert!(cache.dirty_disk.get());
+    }
+
+    #[test]
+    fn torrent_url_hashes_are_cached_in_memory() {
+        let mut cache = test_cache();
+        assert!(cache
+            .get_torrent_hashes("https://example.com/a.torrent")
+            .is_none());
+        cache.record_torrent_hashes("https://example.com/a.torrent", &["abc".into()]);
+        assert_eq!(
+            cache.get_torrent_hashes("https://example.com/a.torrent"),
+            Some(vec!["abc".to_owned()])
+        );
+        assert!(!cache.dirty_disk.get());
     }
 
     #[test]

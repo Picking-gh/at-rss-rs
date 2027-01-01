@@ -91,7 +91,54 @@ pub fn redirect_policy() -> redirect::Policy {
     })
 }
 
-/// Redact query strings, fragments and tracker/extra magnet parameters before logging.
+fn has_safe_extension(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    [
+        ".torrent", ".xml", ".rss", ".atom", ".json", ".html", ".htm", ".txt", ".nfo", ".jpg",
+        ".jpeg", ".png", ".gif", ".webp", ".zip", ".mp4", ".mkv", ".avi",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+/// True for path segments that likely contain opaque tokens (long IDs, hex
+/// hashes, JWTs, API keys) rather than human-readable route names/filenames.
+fn is_opaque_path_segment(segment: &str) -> bool {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return false;
+    }
+    // Preserve recognizable filenames (e.g. Show.S01E01.1080p.torrent).
+    if has_safe_extension(segment) {
+        return false;
+    }
+    if !segment
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '~' | '.'))
+    {
+        return false;
+    }
+    let has_alpha = segment.chars().any(|c| c.is_ascii_alphabetic());
+    let has_digit = segment.chars().any(|c| c.is_ascii_digit());
+    segment.len() >= 16
+        || (segment.len() >= 8 && !has_alpha)
+        || (segment.len() >= 12 && has_alpha && has_digit)
+}
+
+fn redact_path(path: &str) -> String {
+    path.split('/')
+        .map(|segment| {
+            if is_opaque_path_segment(segment) {
+                "<redacted>"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Redact query strings, fragments, opaque path tokens and tracker/extra magnet
+/// parameters before logging.
 pub fn redact_url(url_str: &str) -> String {
     let Ok(parsed) = url::Url::parse(url_str) else {
         return "<invalid-url>".into();
@@ -103,7 +150,7 @@ pub fn redact_url(url_str: &str) -> String {
             if let Some(port) = parsed.port() {
                 out.push_str(&format!(":{port}"));
             }
-            out.push_str(parsed.path());
+            out.push_str(&redact_path(parsed.path()));
             if parsed.query().is_some() {
                 out.push_str("?<redacted>");
             }
@@ -299,6 +346,51 @@ mod tests {
             "magnet:?xt=urn:btih:abc"
         );
         assert_eq!(redact_url("not a url"), "<invalid-url>");
+        assert_eq!(
+            redact_url("https://example.com/rss/0123456789abcdef0123456789abcdef"),
+            "https://example.com/rss/<redacted>"
+        );
+        assert_eq!(
+            redact_url("https://example.com/files/Show.S01E01.1080p.torrent"),
+            "https://example.com/files/Show.S01E01.1080p.torrent"
+        );
+        assert_eq!(
+            redact_url("https://example.com/rss/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3In0.sig"),
+            "https://example.com/rss/<redacted>"
+        );
+    }
+
+    struct DenyResolver;
+
+    impl Resolve for DenyResolver {
+        fn resolve(&self, name: Name) -> Resolving {
+            let host = name.as_str().to_owned();
+            Box::pin(async move {
+                Err(Box::new(IoError::new(
+                    ErrorKind::PermissionDenied,
+                    format!("blocked test host {host:?}"),
+                )) as BoxError)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn recognizes_resolver_blocked_errors_as_permanent() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(DenyResolver))
+            .build()
+            .expect("test client");
+        let err = client
+            .get("http://blocked.invalid/")
+            .send()
+            .await
+            .expect_err("resolver should block request");
+        assert!(
+            is_blocked_request_error(&err),
+            "expected blocked error classification, got: {err:?}"
+        );
     }
 
     #[test]

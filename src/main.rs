@@ -9,8 +9,9 @@ mod task;
 mod zhconv;
 
 use std::{
+    collections::HashMap,
     net::{SocketAddr, ToSocketAddrs},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -101,6 +102,8 @@ async fn main() -> anyhow::Result<()> {
     let http_client = client_builder.build().expect("reqwest Client");
 
     // ── Initialize cache ────────────────────────────────────────────
+    let lock_path = Cache::lock_path(cli.cache_path.as_deref())?;
+    let _cache_lock = acquire_instance_lock(&lock_path)?;
     let cache = Cache::new(cli.cache_path.as_deref())?;
     let cache = Arc::new(Mutex::new(cache));
 
@@ -153,7 +156,7 @@ async fn main() -> anyhow::Result<()> {
     let mut tasks: Vec<task::ScheduledTask> = parsed_tasks
         .into_iter()
         .map(|pt| task::ScheduledTask::from_parsed(pt, cli.allow_private_network))
-        .collect();
+        .collect::<anyhow::Result<_>>()?;
 
     // ── File watcher ────────────────────────────────────────────────
     let watcher_cancel = CancellationToken::new();
@@ -165,6 +168,10 @@ async fn main() -> anyhow::Result<()> {
     ));
 
     // ── Main loop: serial scheduler ─────────────────────────────────
+    // Register signal handlers once and reuse the same future across loop
+    // iterations so a signal cannot be missed when the select is re-created.
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     let mut reload_enabled = true;
     loop {
         let now = Instant::now();
@@ -191,7 +198,7 @@ async fn main() -> anyhow::Result<()> {
 
         let sleep_dur = next_due - now;
         tokio::select! {
-            _ = shutdown_signal() => {
+            _ = &mut shutdown => {
                 info!("shutting down...");
                 break;
             }
@@ -201,11 +208,10 @@ async fn main() -> anyhow::Result<()> {
                         info!("config file changed, reloading...");
                         match config::load_config(&cli.config, cli.default_fetch_interval) {
                             Ok(parsed) => {
-                                tasks = parsed
-                                    .into_iter()
-                                    .map(|pt| task::ScheduledTask::from_parsed(pt, cli.allow_private_network))
-                                    .collect();
-                                info!(count = tasks.len(), "tasks reloaded");
+                                match reload_tasks(&mut tasks, parsed, cli.allow_private_network) {
+                                    Ok(()) => info!(count = tasks.len(), "tasks reloaded"),
+                                    Err(e) => error!(%e, "failed to build reloaded tasks – keeping old tasks"),
+                                }
                             }
                             Err(e) => error!(%e, "failed to reload config – keeping old tasks"),
                         }
@@ -238,6 +244,82 @@ async fn main() -> anyhow::Result<()> {
 
     info!("all tasks stopped, exiting");
     Ok(())
+}
+
+/// Rebuild the task list while preserving unchanged tasks (including their
+/// `next_run` schedule and `first_fetch` state) across config reloads.
+/// On error, `tasks` is left untouched.
+fn reload_tasks(
+    tasks: &mut Vec<task::ScheduledTask>,
+    parsed: Vec<config::ParsedTask>,
+    allow_private_network: bool,
+) -> anyhow::Result<()> {
+    let mut reuse = vec![false; parsed.len()];
+    let mut replacements: Vec<Option<task::ScheduledTask>> = Vec::with_capacity(parsed.len());
+
+    for (idx, pt) in parsed.iter().enumerate() {
+        if tasks.iter().any(|old| old.matches_parsed(pt)) {
+            reuse[idx] = true;
+            replacements.push(None);
+        } else {
+            replacements.push(Some(task::ScheduledTask::from_parsed(
+                pt.clone(),
+                allow_private_network,
+            )?));
+        }
+    }
+
+    let mut old_by_name: HashMap<String, task::ScheduledTask> = std::mem::take(tasks)
+        .into_iter()
+        .map(|t| (t.name.clone(), t))
+        .collect();
+    let mut new_tasks = Vec::with_capacity(parsed.len());
+    for (idx, pt) in parsed.into_iter().enumerate() {
+        if reuse[idx] {
+            if let Some(task) = old_by_name.remove(&pt.name) {
+                new_tasks.push(task);
+            }
+        } else if let Some(task) = replacements[idx].take() {
+            new_tasks.push(task);
+        }
+    }
+    *tasks = new_tasks;
+    Ok(())
+}
+
+/// Hold an exclusive non-blocking lock for the lifetime of the process so a
+/// second daemon cannot corrupt the same cache/config state.
+#[cfg(unix)]
+fn acquire_instance_lock(lock_path: &Path) -> anyhow::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)
+        .with_context(|| format!("failed to open cache lock {}", lock_path.display()))?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        anyhow::bail!(
+            "another qat-rss instance is already using this cache (lock {}): {}",
+            lock_path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(Some(file))
+}
+
+#[cfg(not(unix))]
+fn acquire_instance_lock(_lock_path: &Path) -> anyhow::Result<Option<std::fs::File>> {
+    warn!("cache instance locking is not supported on this platform");
+    Ok(None)
 }
 
 fn resolve_api_token(cli: &Cli) -> anyhow::Result<String> {
@@ -366,4 +448,95 @@ fn resolve_listen_addr(addr: &str) -> anyhow::Result<SocketAddr> {
         .context("failed to resolve listen address")?
         .next()
         .context("listen address resolved to zero addresses")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ParsedDownloader, ParsedTask};
+
+    fn ensure_crypto_provider() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+    }
+
+    fn parsed_task(name: &str, feed: &str, interval_min: u64) -> ParsedTask {
+        ParsedTask {
+            name: name.into(),
+            feeds: vec![feed.into()],
+            downloaders: vec![ParsedDownloader {
+                rpc_type: "aria2c".into(),
+                rpc_url: "http://127.0.0.1:6800/jsonrpc".into(),
+                token: None,
+                username: None,
+                password: None,
+                auto_clean_up: false,
+                download_dir: None,
+            }],
+            filter: None,
+            extracter: None,
+            interval_secs: interval_min * 60,
+        }
+    }
+
+    #[test]
+    fn reload_preserves_unchanged_task_schedule_and_rebuilds_changed_task() {
+        ensure_crypto_provider();
+        let mut tasks = vec![
+            task::ScheduledTask::from_parsed(
+                parsed_task("unchanged", "https://example.com/a", 10),
+                false,
+            )
+            .unwrap(),
+            task::ScheduledTask::from_parsed(
+                parsed_task("changed", "https://example.com/b", 10),
+                false,
+            )
+            .unwrap(),
+        ];
+        let preserved = Instant::now() + Duration::from_secs(3600);
+        tasks[0].next_run = preserved;
+
+        let before = Instant::now();
+        reload_tasks(
+            &mut tasks,
+            vec![
+                parsed_task("unchanged", "https://example.com/a", 10),
+                parsed_task("changed", "https://example.com/b", 30),
+                parsed_task("added", "https://example.com/c", 10),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].name, "unchanged");
+        assert_eq!(tasks[0].next_run, preserved);
+        assert_eq!(tasks[1].name, "changed");
+        assert!(tasks[1].next_run >= before);
+        assert_eq!(tasks[1].interval_secs, 30 * 60);
+        assert_eq!(tasks[2].name, "added");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instance_lock_rejects_second_holder() {
+        let path = std::env::temp_dir().join(format!(
+            "qat-rss-lock-test-{}-{}.lock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let first = acquire_instance_lock(&path).unwrap();
+        assert!(first.is_some());
+        assert!(acquire_instance_lock(&path).is_err());
+        drop(first);
+        let second = acquire_instance_lock(&path).unwrap();
+        assert!(second.is_some());
+        drop(second);
+        let _ = std::fs::remove_file(&path);
+    }
 }

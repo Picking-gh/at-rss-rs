@@ -57,6 +57,7 @@ src/
 ```
 CLI.parse() → load_config(YAML) → ParsedTask[]
   ├── reqwest::Client (shared, bounded pool: 2 idle/host, 30s timeout, public-only DNS + redirect policy unless --allow-private-network)
+  ├── Instance lock (flock on cache lock file; second daemon exits)
   ├── Cache::new()  (~/.cache/qat-rss-rs.cache or --cache-path, XDG_CACHE_HOME aware, migrate old text/JSON)
   ├── Web server (axum, if --web-listen)
   │     └── API validates config → writes config file → file watcher → reload trigger
@@ -76,7 +77,7 @@ loop {
         continue
     tokio::select!:
         shutdown    → graceful shutdown (Ctrl+C / SIGTERM)
-        reload_rx   → reload config (tasks replaced, first_fetch=true)
+        reload_rx   → reload config (unchanged tasks keep schedule/state; changed/new tasks rebuilt)
         sleep(dur)  → wake when next task is due
 }
 ```
@@ -120,9 +121,9 @@ HTTP Request
   │
   ├── /api/tasks → auth_middleware (Bearer token, only on /api/*)
   │     ├── GET    → config_lock → read YAML → mask credentials → JSON
-  │     ├── POST   → validate task config → config_lock → write YAML → file watcher → reload
-  │     ├── PUT    → validate task config → config_lock → merge/normalize credentials → write YAML → reload
-  │     └── DELETE → config_lock → remove task → write YAML → reload
+  │     ├── POST   → validate task config → config_lock → write raw YAML → file watcher → reload
+  │     ├── PUT    → validate task config → config_lock → merge/normalize credentials + preserve unknown fields → write raw YAML → reload
+  │     └── DELETE → config_lock → remove task → write raw YAML → reload
   │
   └── / (SPA fallback) → serve_spa: file lookup → index.html fallback
 ```
@@ -160,11 +161,11 @@ N\txt:["urn:btmh:1220abcd"]
 Why not JSON/SQLite?
 - **Human-readable**: grep/awk friendly for debugging
 - **Line-based**: append-safe, trivial to parse
-- **Atomic write**: write `.tmp` → rename (POSIX atomic)
+- **Atomic write**: write `.tmp` (0600) → fsync → rename → fsync directory (POSIX atomic)
 - **Migration path**: old text/JSON cache formats auto-convert on first load (cache location is `--cache-path`, `XDG_CACHE_HOME`, or `~/.cache`)
 - **Escaped fields**: backslashes, tabs, newlines and carriage returns in feed URLs/GUIDs are escaped, so arbitrary feed data cannot corrupt the line format
 - **Dedup retention**: feed items and global seen sets are retained for feeds removed from config so frontend/config edits do not cause duplicate downloads
-- **Status semantics**: normal polls trust all cached states including `skipped` (so an entry filtered out by unchanged config is not re-evaluated); restarts and hot reloads reset `first_fetch` and re-evaluate cached entries once (allowing filter changes to re-include previously skipped entries). `added` and `skipped` markers are retained; `permanent` markers expire 30 days after they were last written; seen hashes are retained
+- **Status semantics**: normal polls trust all cached states including `skipped` (so an entry filtered out by unchanged config is not re-evaluated); restarts and config reloads reset `first_fetch` for changed tasks and re-evaluate cached entries once (allowing filter changes to re-include previously skipped entries). `added` and `skipped` markers are retained; `permanent` markers expire 30 days after they were last written; seen hashes are retained. A lock file prevents two daemon instances from sharing/overwriting the same cache
 
 ### 4. Cache access: per-feed reads with short lock holds
 
@@ -186,7 +187,7 @@ provides interior mutability for `&self` methods without adding a nested Mutex.
 ### 5. Two-phase entry processing
 
 Step 1 (synchronous): evaluate entry → returns all `EntryCandidate`s found in the entry (all matching trick-mode hashes, all enclosure/link magnets and `.torrent` URLs).  
-Step 2 (async): download any `.torrent` candidate files. Downloads are processed serially per feed after entry evaluation.
+Step 2 (async): download any `.torrent` candidate files. Downloads are processed serially per feed after entry evaluation; an in-memory URL→infohash cache avoids re-downloading the same `.torrent` URL across candidates and poll cycles within one process run.
 
 Benefits:
 - Entries evaluated without holding lock or consuming connections
@@ -220,11 +221,11 @@ predictable. All tasks share a single `reqwest::Client`.
 
 ### 7. Credential masking in API
 
-Non-empty downloader credentials (tokens, passwords) are replaced with `"******"` in API responses. On update, if the incoming credential is `"******"` or missing, the existing value is preserved; empty strings and leftover masks are normalized to `None` before writing. Incoming downloaders are matched to existing ones by exact `(type, host, port)` first, then by same array slot/type, then by unique remaining downloader of the same type, so editing host/port/rpcPath does not immediately drop credentials. Task creation uses the same credential normalization as updates.
+Non-empty downloader credentials (tokens, passwords) are replaced with `"******"` in API responses. On update, if the incoming credential is `"******"` or missing, the existing value is preserved; empty strings and leftover masks are normalized to `None` before writing. API write paths operate on raw `serde_yaml::Value` task mappings, so structurally invalid tasks and unknown top-level task fields are preserved when other tasks are edited; unknown top-level fields on an updated task are merged back where possible. Incoming downloaders are matched to existing ones by exact `(type, host, port)` first, then by same array slot/type, then by unique remaining downloader of the same type, so editing host/port/rpcPath does not immediately drop credentials. Task creation uses the same credential normalization as updates.
 
 ### 8. Filter keyword normalization and tri-state include
 
-Filter keywords are pre-split, lowered, and t2s-converted once during `load_config()`. The `all_keywords_match()` hot path does zero allocation — pure string `contains()` on pre-split `&[String]`.
+Filter keywords are pre-split, lowered, and t2s-converted once during `load_config()`. The `all_keywords_match()` hot path does zero allocation — pure string `contains()` on pre-split `&[String]`. The extracter regex is also compiled once during `load_config()` and reused for every feed fetch/poll.
 
 `include` is parsed into an explicit tri-state:
 
@@ -237,7 +238,9 @@ Empty/blank keyword groups in include or exclude are rejected during validation 
 ### 9. Graceful shutdown
 
 Shutdown is handled in the main `tokio::select!` loop. Since tasks run serially,
-Ctrl+C and (on Unix) SIGTERM are processed between executions.
+Ctrl+C and (on Unix) SIGTERM are processed between executions. The shutdown
+future is created once and pinned outside the loop so repeated select iterations
+do not re-register signal handlers.
 
 Shutdown sequence:
 1. Cancel file watcher token, join watcher handle
@@ -246,7 +249,7 @@ Shutdown sequence:
 
 ### 10. Transmission session-id renewal
 
-Transmission requires a session-id header. On 409 Conflict, the response contains a new session-id. The client retries once (max 2 attempts, loop bounded) with the refreshed id.
+Transmission requires a session-id header. On 409 Conflict, the response contains a new session-id. The client retries once (max 2 attempts, loop bounded) with the refreshed id. Cleanup removes only stopped (`status == 0`) finished torrents (`isFinished` or `percentDone >= 1.0`); actively seeding torrents are kept.
 
 ### 11. qBittorrent SID cookie authentication
 
@@ -261,15 +264,15 @@ The shared HTTP client used for feed and torrent fetching has:
 - pre-request URL validation rejecting non-http(s) schemes, localhost names and non-public IP literals;
 - environment `HTTP(S)_PROXY` is disabled for this client (a proxy resolves targets itself and bypasses `PublicOnlyResolver`).
 
-Downloader RPC clients are separate and may still connect to localhost/LAN downloaders. Feed and torrent URLs must resolve to public addresses by default; pass `--allow-private-network` to explicitly disable this protection for local feed setups.
+Downloader RPC clients are separate, bypass environment proxies (`.no_proxy()`), and may still connect to localhost/LAN downloaders. Feed and torrent URLs must resolve to public addresses by default; pass `--allow-private-network` to explicitly disable this protection for local feed setups.
 
 ### 13. Log URL redaction and feed failure classification
 
-Feed/torrent URLs and magnet URIs are redacted before logging: query strings and fragments become `<redacted>`, and magnet links keep only `xt=` hashes, dropping tracker/passkey parameters. Redirect targets and `reqwest` errors are logged without raw URLs (`without_url`/`redact_url`).
+Feed/torrent URLs and magnet URIs are redacted before logging: query strings and fragments become `<redacted>`, opaque path segments (long IDs/hashes/tokens) become `<redacted>` while route names and filenames with extensions are kept, and magnet links keep only `xt=` hashes, dropping tracker/passkey parameters. Redirect targets and `reqwest` errors are logged without raw URLs (`without_url`/`redact_url`).
 
-Feed and `.torrent` HTTP 4xx responses (except 408/429), oversized bodies, SSRF-blocked targets (including DNS-resolver and redirect rejections) are classified as permanent failures for the current cycle, so the task does not sleep and retry them three times; network errors, 5xx, 408/429, parse errors and malformed `.torrent` responses remain retryable on the next interval. A task with multiple feeds retries if any feed failed retryably, even when other feeds succeeded.
+Feed and `.torrent` HTTP 4xx responses (except 408/429), oversized bodies, malformed `.torrent` content, SSRF-blocked targets (including DNS-resolver and redirect rejections) are classified as permanent failures for the current cycle, so the task does not sleep and retry them three times; malformed `.torrent` entries are recorded as `permanent` and retried only after the 30-day marker expiry or a config reload. Network errors, 5xx, 408/429 and feed parse errors remain retryable on the next interval. With multiple feeds, retries within the cycle target only the retryably failed feed(s); healthy feeds are not re-fetched.
 
-Cache entries whose GUID scrolls out of the current feed snapshot are retained (not pruned per fetch), so temporarily empty/truncated feeds or rolling-window feeds do not cause duplicate downloads when old entries reappear. Empty skip markers are still expired after 30 days for feeds that have not changed.
+Cache entries whose GUID scrolls out of the current feed snapshot are retained (not pruned per fetch), so temporarily empty/truncated feeds or rolling-window feeds do not cause duplicate downloads when old entries reappear. `added`/`skipped` markers are retained; `permanent` markers expire 30 days after they were last written.
 
 ## External Dependencies
 
@@ -283,6 +286,7 @@ Cache entries whose GUID scrolls out of the current feed snapshot are retained (
 | `indexmap` | Preserve YAML task order across API writes |
 | `clap` | CLI argument parsing |
 | `notify` | File system watcher for config hot-reload |
+| `libc` (Unix) | `flock` instance lock for cache file |
 | `anyhow` | Ergonomic error handling for binary |
 | `sha1` + `hex` | Torrent info-hash computation |
 | `url` | URL parsing for magnet links |

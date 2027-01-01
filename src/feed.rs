@@ -2,11 +2,10 @@ use std::collections::HashSet;
 
 use anyhow::Context;
 use feed_rs::model::Entry;
-use regex::Regex;
 use tracing::{debug, warn};
 
 use crate::{
-    config::{ExtracterConfig, IncludeFilter, ParsedFilterConfig},
+    config::{CompiledExtracter, IncludeFilter, ParsedFilterConfig},
     zhconv,
 };
 
@@ -107,12 +106,7 @@ fn is_permanent_http_status(status: reqwest::StatusCode) -> bool {
 pub struct FeedParser {
     pub(crate) items: Vec<Entry>,
     filter: Option<ParsedFilterConfig>,
-    extracter: Option<ParsedExtracter>,
-}
-
-struct ParsedExtracter {
-    tag: String,
-    re: Regex,
+    extracter: Option<CompiledExtracter>,
 }
 
 impl FeedParser {
@@ -121,7 +115,7 @@ impl FeedParser {
         feed_url: &str,
         client: &reqwest::Client,
         filter: Option<ParsedFilterConfig>,
-        extracter: Option<ExtracterConfig>,
+        extracter: Option<CompiledExtracter>,
         allow_private_network: bool,
     ) -> anyhow::Result<FeedFetchResult> {
         if !allow_private_network {
@@ -175,20 +169,10 @@ impl FeedParser {
             }
         };
 
-        let parsed_extracter = match extracter {
-            Some(e) => {
-                let tag = e.tag.to_lowercase();
-                let re = Regex::new(&e.pattern)
-                    .map_err(|err| anyhow::anyhow!("invalid extracter pattern: {err}"))?;
-                Some(ParsedExtracter { tag, re })
-            }
-            None => None,
-        };
-
         Ok(FeedFetchResult::Fetched(Self {
             items: feed.entries,
             filter,
-            extracter: parsed_extracter,
+            extracter,
         }))
     }
 
@@ -246,7 +230,7 @@ impl FeedParser {
     fn try_extract_trick(
         &self,
         entry: &Entry,
-        ext: &ParsedExtracter,
+        ext: &CompiledExtracter,
         known_hashes: &HashSet<String>,
     ) -> EntryAction {
         let values = get_tag_values(entry, &ext.tag);
@@ -305,9 +289,7 @@ impl FeedParser {
             }
             match self.handle_torrent_url(url, known_hashes) {
                 UrlResult::Torrent(item) => candidates.push(EntryCandidate::Torrent(item)),
-                UrlResult::FetchTorrent(url) => {
-                    candidates.push(EntryCandidate::FetchTorrent(url))
-                }
+                UrlResult::FetchTorrent(url) => candidates.push(EntryCandidate::FetchTorrent(url)),
                 UrlResult::Known(hashes) => known_hashes_acc.extend(hashes),
                 UrlResult::Skip => {}
             }
@@ -471,8 +453,11 @@ pub async fn download_torrent(
     match crate::bencode::extract_infohash(&bytes) {
         Some(hashes) => Some(hashes),
         None => {
-            warn!(url = %crate::ssrf::redact_url(url), "torrent file is malformed (transient), will retry");
-            None
+            warn!(url = %crate::ssrf::redact_url(url), "torrent file is malformed, marking permanent");
+            // Treat malformed content as a permanent failure for this entry:
+            // the cached marker expires after 30 days (or on reload), so a
+            // temporary bad response does not cause an HTTP request every poll.
+            Some(vec![])
         }
     }
 }
@@ -494,11 +479,7 @@ fn get_tag_values(entry: &Entry, tag: &str) -> Vec<String> {
             .as_ref()
             .map(|t| vec![t.content.clone()])
             .unwrap_or_default(),
-        "link" => entry
-            .links
-            .first()
-            .map(|l| vec![l.href.clone()])
-            .unwrap_or_default(),
+        "link" => entry.links.iter().map(|l| l.href.clone()).collect(),
         "description" => entry
             .summary
             .as_ref()
@@ -711,10 +692,7 @@ mod tests {
             let parser = FeedParser {
                 items: vec![],
                 filter: None,
-                extracter: Some(ParsedExtracter {
-                    tag: "description".into(),
-                    re: Regex::new(pattern).unwrap(),
-                }),
+                extracter: Some(CompiledExtracter::new("description", pattern).unwrap()),
             };
             match parser.evaluate_entry(entry, &HashSet::new()) {
                 EntryAction::Candidates(items) => {
@@ -732,6 +710,34 @@ mod tests {
                     std::mem::discriminant(&other)
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn trick_mode_link_tag_scans_all_links() {
+        let h2 = "89abcdef0123456789abcdef0123456789abcdef";
+        let xml = format!(
+            r#"<rss version="2.0"><channel><title>t</title><item><title>e</title><guid>g</guid><link>https://example.com/no-hash</link><link>https://example.com/{h2}</link></item></channel></rss>"#
+        );
+        let feed = feed_rs::parser::parse(xml.as_bytes()).unwrap();
+        let entry = &feed.entries[0];
+        let parser = FeedParser {
+            items: vec![],
+            filter: None,
+            extracter: Some(CompiledExtracter::new("link", "[0-9a-f]{40}").unwrap()),
+        };
+        match parser.evaluate_entry(entry, &HashSet::new()) {
+            EntryAction::Candidates(items) => {
+                let hashes: Vec<&str> = items
+                    .iter()
+                    .map(|c| match c {
+                        EntryCandidate::Torrent(item) => item.info_hashes[0].as_str(),
+                        EntryCandidate::FetchTorrent(_) => panic!("unexpected torrent fetch"),
+                    })
+                    .collect();
+                assert!(hashes.contains(&h2));
+            }
+            _ => panic!("expected candidates"),
         }
     }
 

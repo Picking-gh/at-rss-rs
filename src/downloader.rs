@@ -37,13 +37,16 @@ pub enum DownloaderClient {
 }
 
 impl DownloaderClient {
-    pub fn new(dl: &ParsedDownloader) -> Self {
+    pub fn new(dl: &ParsedDownloader) -> anyhow::Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            // Downloader RPC connections are usually localhost/LAN; bypass
+            // environment proxies unless explicitly configured otherwise.
+            .no_proxy()
             .build()
-            .expect("failed to build HTTP client (TLS backend unavailable?)");
+            .map_err(|e| anyhow::anyhow!("failed to build downloader HTTP client: {e}"))?;
 
-        match dl.rpc_type.as_str() {
+        Ok(match dl.rpc_type.as_str() {
             "aria2c" => {
                 let token_prefix = dl
                     .token
@@ -82,8 +85,8 @@ impl DownloaderClient {
                 client,
                 download_dir: dl.download_dir.clone(),
             },
-            _ => panic!("unknown downloader type: {}", dl.rpc_type),
-        }
+            other => anyhow::bail!("unknown downloader type: {other}"),
+        })
     }
 
     pub async fn add_torrent(&self, uri: &str) -> anyhow::Result<()> {
@@ -804,6 +807,13 @@ async fn qbt_delete_torrents(
     ))
 }
 
+/// Completed/seeding states used by cleanup. qBittorrent reports completed
+/// torrents as `uploading` or with a `*UP` state suffix (pausedUP, queuedUP,
+/// stalledUP, checkingUP, forcedUP), or progress >= 1.0.
+fn qbt_is_completed(progress: f64, state: &str) -> bool {
+    progress >= 1.0 || state.eq_ignore_ascii_case("uploading") || state.ends_with("UP")
+}
+
 async fn qbittorrent_cleanup(
     client: &reqwest::Client,
     rpc_url: &str,
@@ -824,11 +834,9 @@ async fn qbittorrent_cleanup(
         }
     };
 
-    // Completed states: progress >= 1.0 or state ending in "UP"
-    // See qBittorrent docs: uploading, pausedUP, queuedUP, stalledUP, checkingUP, forcedUP
     let completed: Vec<&str> = list
         .iter()
-        .filter(|t| t.progress >= 1.0 || t.state.ends_with("UP"))
+        .filter(|t| qbt_is_completed(t.progress, &t.state))
         .map(|t| t.hash.as_str())
         .collect();
 
@@ -847,6 +855,15 @@ async fn qbittorrent_cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qbt_completed_states_include_uploading_and_up_suffix() {
+        assert!(qbt_is_completed(1.0, "stalledDL"));
+        assert!(qbt_is_completed(0.5, "uploading"));
+        assert!(qbt_is_completed(0.5, "pausedUP"));
+        assert!(qbt_is_completed(0.5, "checkingUP"));
+        assert!(!qbt_is_completed(0.5, "downloading"));
+    }
 
     #[test]
     fn aria2_missing_result_is_an_error() {
